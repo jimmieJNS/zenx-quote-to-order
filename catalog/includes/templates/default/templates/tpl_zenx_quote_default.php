@@ -1,0 +1,418 @@
+<?php
+/** zenX Quote-to-Order storefront template. */
+$e = static fn($v) => ZenxQuoteManager::e($v);
+$storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
+?>
+<style>
+.zenx-quote-page .zenx-quote-box{border:1px solid #d9e2ec;border-radius:8px;padding:16px;margin:16px 0;background:#f8fafc}
+.zenx-quote-page label{margin-right:14px}
+.zenx-quote-page input,.zenx-quote-page select,.zenx-quote-page textarea{max-width:100%}
+.zenx-quote-table-wrap{overflow-x:auto}
+.zenx-quote-items{width:100%;min-width:640px}
+.zenx-quote-items .zenx-quote-col-item{width:42%}
+.zenx-quote-items td:first-child{overflow-wrap:break-word}
+.zenx-quote-items input[type="text"]{width:100%}
+.zenx-quote-area-note{display:block;font-size:13px;color:#475569;margin-top:4px}
+.zenx-quote-area-est{display:block;font-weight:700;color:#075985;margin-top:2px}
+@media print{.zenx-quote-noprint,#headerWrapper,#navMainWrapper,#footer,#navBreadCrumb{display:none!important}}
+
+.zenx-quote-actions{display:flex;flex-wrap:wrap;gap:12px;margin:20px 0}
+.zenx-quote-page .zenx-quote-btn{display:inline-flex!important;align-items:center;justify-content:center;min-height:48px;padding:12px 22px!important;border:2px solid #075985!important;border-radius:8px!important;background:#fff!important;color:#075985!important;font-size:16px!important;font-weight:700!important;line-height:1.2!important;text-decoration:none!important;cursor:pointer;box-shadow:0 2px 5px rgba(0,0,0,.18)}
+.zenx-quote-page .zenx-quote-btn:hover,.zenx-quote-page .zenx-quote-btn:focus{background:#e0f2fe!important;color:#0c4a6e!important;text-decoration:none!important;outline:3px solid rgba(14,165,233,.35);outline-offset:2px}
+.zenx-quote-page .zenx-quote-btn-primary{background:#0369a1!important;border-color:#0369a1!important;color:#fff!important}
+.zenx-quote-page .zenx-quote-btn-primary:hover,.zenx-quote-page .zenx-quote-btn-primary:focus{background:#075985!important;color:#fff!important}
+.zenx-quote-page .zenx-quote-btn-danger{background:#fff!important;border-color:#b91c1c!important;color:#b91c1c!important}
+.zenx-quote-page .zenx-quote-btn-danger:hover,.zenx-quote-page .zenx-quote-btn-danger:focus{background:#fef2f2!important;color:#991b1b!important}
+.zenx-quote-page .zenx-quote-btn-large{min-height:56px;padding:15px 28px!important;font-size:18px!important}
+@media(max-width:640px){.zenx-quote-actions .zenx-quote-btn{flex:1 1 100%}}
+</style>
+<div class="centerColumn zenx-quote-page">
+<?php if (!empty($zenxQuoteError)) { ?><div class="alert alert-danger" role="alert"><?php echo $e($zenxQuoteError); ?></div><?php } ?>
+<?php if (!empty($zenxQuoteNotice)) { ?><div class="alert alert-success" role="alert"><?php echo $e($zenxQuoteNotice); ?></div><?php } ?>
+
+<?php if ($zenxQuoteView === 'view' && $zenxQuote) { $q = $zenxQuote; $t = ZenxQuoteManager::totals($q, $zenxQuoteItems); ?>
+  <h1>Quote <?php echo $e($q['quote_number']); ?></h1>
+  <p><strong><?php echo $e($storeName); ?></strong> &middot; Status: <strong><?php echo $e(ZenxQuoteManager::statusLabel((string)$q['status'])); ?></strong>
+  <?php if ((int)$q['orders_id'] > 0) { ?> &middot; Order #<?php echo (int)$q['orders_id']; ?><?php } ?>
+  <?php if (trim((string)($q['expiry_date'] ?? '')) !== '' && $q['expiry_date'] !== '0000-00-00') { ?>
+    &middot; Valid until <?php echo $e(date('F j, Y', strtotime((string)$q['expiry_date']))); ?><?php } ?></p>
+  <p>Prepared for <?php echo $e($q['customer_name']); ?> (<?php echo $e($q['customer_email']); ?>)
+  <?php if ($q['customer_company'] !== '') { ?> &middot; <?php echo $e($q['customer_company']); } ?>
+  &middot; <?php echo $e(ucfirst((string)$q['fulfillment'])); ?></p>
+
+  <?php if (in_array($q['status'], ['new', 'draft'], true)) { ?>
+    <div class="zenx-quote-box"><p>We are pricing your request and will email you when the quote is ready.</p></div>
+  <?php } ?>
+
+  <div class="zenx-quote-table-wrap"><table class="table zenx-quote-items">
+    <thead><tr><th class="zenx-quote-col-item">Item</th><th>Qty</th><th>Unit price</th><th>Amount</th></tr></thead>
+    <tbody>
+    <?php foreach ($zenxQuoteItems as $it) { ?>
+      <tr><td><?php echo $e($it['products_name']); ?><?php if ($it['products_model'] !== '') { ?> (<?php echo $e($it['products_model']); ?>)<?php } ?>
+      <?php $ctx = ZenxQuoteManager::areaContext($it); if ($ctx !== '') { ?><br><small><?php echo $e($ctx); ?></small><?php } ?>
+      <?php if (trim((string)$it['note']) !== '') { ?><br><small><?php echo $e($it['note']); ?></small><?php } ?></td>
+      <td><?php echo $e(ZenxQuoteManager::qty($it['qty'])); ?><?php echo ($it['unit_basis'] ?? 'each') === 'carton' ? ' cartons' : ((($it['unit_basis'] ?? 'each') === 'sqft') ? ' sq ft' : ''); ?></td>
+      <td><?php echo $e(ZenxQuoteManager::money((float)$it['unit_price'])); ?><?php echo ($it['unit_basis'] ?? 'each') === 'carton' ? '/carton' : ((($it['unit_basis'] ?? 'each') === 'sqft') ? '/sq ft' : ''); ?></td>
+      <td><?php echo $e(ZenxQuoteManager::money((float)$it['qty'] * (float)$it['unit_price'])); ?></td></tr>
+    <?php } ?>
+    </tbody></table></div>
+  <p>Subtotal: <?php echo $e(ZenxQuoteManager::money($t['subtotal'])); ?>
+  <?php if ($t['discount'] > 0) { ?><br>Discount: &minus;<?php echo $e(ZenxQuoteManager::money($t['discount'])); ?><?php } ?>
+  <br>Shipping: <?php echo $e(ZenxQuoteManager::money($t['shipping'])); ?>
+  <br>Tax: <?php echo $e(ZenxQuoteManager::money($t['tax'])); ?>
+  <br><strong>Total: <?php echo $e(ZenxQuoteManager::money($t['total'])); ?></strong>
+  <?php if ($t['deposit_percent'] > 0 && $t['deposit_percent'] < 100) { ?>
+    <br><strong>Due now (<?php echo $e(ZenxQuoteManager::qty($t['deposit_percent'])); ?>% deposit): <?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></strong>
+    <br>Balance after deposit: <?php echo $e(ZenxQuoteManager::money($t['balance'])); ?>
+  <?php } ?></p>
+
+  <?php if (trim((string)$q['customer_message']) !== '') { ?>
+    <div class="zenx-quote-box"><?php echo nl2br($e($q['customer_message'])); ?></div>
+  <?php } ?>
+  <?php $terms = trim(ZenxQuoteManager::cfg('TERMS', '')); if ($terms !== '') { ?>
+    <p><small><?php echo nl2br($e($terms)); ?></small></p>
+  <?php } ?>
+
+  <div class="zenx-quote-actions zenx-quote-noprint" role="group" aria-label="Quote actions">
+    <button type="button" class="zenx-quote-btn zenx-quote-btn-secondary" onclick="window.print()">Print quote</button>
+    <a class="zenx-quote-btn zenx-quote-btn-secondary" href="<?php echo $e(ZenxQuoteManager::viewUrl($q, '&pdf=1')); ?>">Download PDF</a>
+  </div>
+
+  <?php if (in_array($q['status'], ['sent', 'viewed', 'accepted'], true) && !ZenxQuoteManager::isExpired($q)) { ?>
+    <div class="zenx-quote-box zenx-quote-noprint">
+      <h2>Accept this quote</h2>
+      <p>Accepting loads these items at the quoted prices and takes you to checkout to pay
+      <strong><?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></strong><?php echo $t['balance'] > 0 ? ' now, with ' . $e(ZenxQuoteManager::money($t['balance'])) . ' due later' : ''; ?>.</p>
+      <?php echo zen_draw_form('zenx_quote_accept', ZenxQuoteManager::viewUrl($q)); ?>
+        <?php echo zen_draw_hidden_field('action', 'accept'); ?>
+        <button type="submit" class="zenx-quote-btn zenx-quote-btn-primary zenx-quote-btn-large">Accept &amp; Pay <?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></button>
+      </form>
+      <h3>Ask a question</h3>
+      <?php echo zen_draw_form('zenx_quote_question', ZenxQuoteManager::viewUrl($q)); ?>
+        <?php echo zen_draw_hidden_field('action', 'question'); ?>
+        <p><textarea name="question" rows="3" cols="60" required></textarea></p>
+        <button type="submit" class="zenx-quote-btn zenx-quote-btn-secondary">Send question</button>
+      </form>
+      <h3>Decline</h3>
+      <?php echo zen_draw_form('zenx_quote_decline', ZenxQuoteManager::viewUrl($q)); ?>
+        <?php echo zen_draw_hidden_field('action', 'decline'); ?>
+        <p><input type="text" name="decline_reason" size="50" placeholder="Reason (optional)"></p>
+        <button type="submit" class="zenx-quote-btn zenx-quote-btn-danger">Decline quote</button>
+      </form>
+    </div>
+  <?php } elseif ($q['status'] === 'converted') { ?>
+    <div class="zenx-quote-box"><p>This quote is now order <strong>#<?php echo (int)$q['orders_id']; ?></strong>. Thank you!</p></div>
+  <?php } elseif ($q['status'] === 'expired' || ZenxQuoteManager::isExpired($q)) { ?>
+    <div class="zenx-quote-box"><p>This quote has expired. <a href="<?php echo $e(zen_href_link('zenx_quote')); ?>">Request a new quote</a> and we will re-price it.</p></div>
+  <?php } ?>
+
+<?php } else { ?>
+  <h1>Request a Quote</h1>
+  <p>Tell us what you need and we will email you a priced quote with a link to accept and pay online.</p>
+
+  <?php if (!empty($zenxQuoteMine)) { ?>
+    <h2>My Quotes</h2>
+    <div class="zenx-quote-table-wrap"><table class="table">
+      <thead><tr><th>Quote</th><th>Date</th><th>Status</th><th>Total</th><th></th></tr></thead><tbody>
+      <?php foreach ($zenxQuoteMine as $mq) { ?>
+        <tr><td><?php echo $e($mq['quote_number']); ?></td>
+        <td><?php echo $e(date('M j, Y', strtotime((string)$mq['date_added']))); ?></td>
+        <td><?php echo $e(ZenxQuoteManager::statusLabel((string)$mq['status'])); ?></td>
+        <td><?php echo $e(ZenxQuoteManager::money((float)$mq['total'])); ?></td>
+        <td><a href="<?php echo $e(ZenxQuoteManager::viewUrl($mq)); ?>">View</a></td></tr>
+      <?php } ?>
+      </tbody></table></div>
+  <?php } ?>
+
+  <?php echo zen_draw_form('zenx_quote_request', zen_href_link('zenx_quote')); ?>
+    <?php echo zen_draw_hidden_field('action', 'request'); ?>
+    <div class="zenx-quote-box">
+      <p><label>Your name *<br><input type="text" name="customer_name" size="40" required
+        value="<?php echo $e($zenxQuoteContact['name'] ?? ''); ?>"></label></p>
+      <p><label>Email *<br><input type="email" name="customer_email" size="40" required
+        value="<?php echo $e($zenxQuoteContact['email'] ?? ''); ?>"></label></p>
+      <p><label>Phone<?php echo ZenxQuoteManager::cfg('REQUIRE_PHONE', 'false') === 'true' ? ' *' : ''; ?><br>
+        <input type="tel" name="customer_phone" size="40" value="<?php echo $e($zenxQuoteContact['phone'] ?? ''); ?>"></label></p>
+      <p><label>Company<br><input type="text" name="customer_company" size="40" value="<?php echo $e($zenxQuoteContact['company'] ?? ''); ?>"></label></p>
+      <p><label>Needed by<br><input type="date" name="needed_by"></label>
+      &nbsp;<label>Delivery or pickup<br>
+        <select name="fulfillment">
+          <option value="either">Either</option>
+          <option value="delivery">Delivery</option>
+          <option value="pickup">Pickup</option>
+        </select></label></p>
+    </div>
+    <h2>Items to quote</h2>
+    <div class="zenx-quote-table-wrap"><table class="table zenx-quote-items" id="zenx-quote-lines">
+      <thead><tr><th class="zenx-quote-col-item">Item</th><th>Model</th><th>Qty / Square Feet</th><th>Note</th></tr></thead>
+      <tbody>
+      <?php
+      $rows = $zenxQuotePrefill !== [] ? $zenxQuotePrefill : [['products_id' => 0, 'name' => '', 'model' => '', 'qty' => 1]];
+      foreach ($rows as $i => $line) { ?>
+        <tr>
+          <td><div class="zenx-quote-search-wrap"><input type="text" name="line_name[]" class="zenx-quote-product-search" size="40" autocomplete="off"
+              value="<?php echo $e($line['name'] ?? ''); ?>"
+              placeholder="Search product name or model, or describe the item"></div>
+              <input type="hidden" name="line_products_id[]" value="<?php echo (int)($line['products_id'] ?? 0); ?>">
+              <input type="hidden" name="line_attributes[]" value="<?php echo $e($line['attributes'] ?? ''); ?>"></td>
+          <td><input type="text" name="line_model[]" size="14" value="<?php echo $e($line['model'] ?? ''); ?>"></td>
+          <td><?php if (!empty($line['is_area'])) { $cov = (float)($line['coverage_sqft'] ?? 0); ?>
+            <label>Square feet to cover *<br>
+            <input type="number" name="line_area[]" class="zenx-quote-area-input" step="any" min="0" size="8" required
+              placeholder="e.g. 500" value="<?php echo ($line['area_sqft'] ?? 0) > 0 ? $e(ZenxQuoteManager::qty($line['area_sqft'])) : ''; ?>"
+              data-coverage="<?php echo $e($cov); ?>" data-mode="<?php echo (int)($line['area_mode'] ?? 0); ?>"></label>
+            <label>Waste %<br><input type="number" name="line_waste[]" class="zenx-quote-waste-input" step="any" min="0" max="50" size="5"
+              value="<?php echo $e(ZenxQuoteManager::qty($line['waste_percent'] ?? ZenxQuoteManager::areaWastePercent())); ?>"></label>
+            <input type="hidden" name="line_qty[]" value="1">
+            <?php if ($cov > 0 && (int)($line['area_mode'] ?? 0) === 2) { ?>
+              <span class="zenx-quote-area-note">Sold by the carton: <?php echo $e(ZenxQuoteManager::qty($cov)); ?> sq ft per carton.</span>
+              <span class="zenx-quote-area-est" aria-live="polite"></span>
+            <?php } elseif ((int)($line['area_mode'] ?? 0) === 2) { ?>
+              <span class="zenx-quote-area-note">Sold by the carton — tell us the square feet and we will work out the cartons.</span>
+            <?php } else { ?>
+              <span class="zenx-quote-area-note">Priced by square foot.</span>
+            <?php } ?>
+          <?php } else { ?>
+            <label>Qty<br><input type="number" name="line_qty[]" step="any" min="0" size="6" value="<?php echo $e(ZenxQuoteManager::qty($line['qty'] ?? 1)); ?>"></label>
+            <input type="hidden" name="line_area[]" value="0"><input type="hidden" name="line_waste[]" value="">
+          <?php } ?></td>
+          <td><input type="text" name="line_note[]" size="24" value="<?php echo $e($line['note'] ?? ''); ?>"></td>
+        </tr>
+      <?php } ?>
+      </tbody></table></div>
+    <p><button type="button" class="zenx-quote-btn zenx-quote-btn-secondary" id="zenx-quote-add-line">Add another item</button></p>
+    <p><label>Notes for us<br><textarea name="notes" rows="4" cols="70"
+      placeholder="Sizes, colors, job details, delivery address area, anything that helps us price it right"></textarea></label></p>
+    <p><button type="submit" class="zenx-quote-btn zenx-quote-btn-primary zenx-quote-btn-large">Send quote request</button></p>
+  </form>
+  <style>
+  .zenx-quote-search-wrap{position:relative}
+  .zenx-quote-search-list{position:absolute;z-index:1050;left:0;right:0;top:100%;margin:2px 0 0;padding:0;list-style:none;background:#fff;border:2px solid #0369a1;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.22);max-height:320px;overflow:auto}
+  .zenx-quote-search-list li{margin:0;padding:0}
+  .zenx-quote-search-list button{display:block;width:100%;text-align:left;background:#fff;border:0;border-bottom:1px solid #e2e8f0;padding:10px 12px;cursor:pointer;color:#0f172a;font-size:15px;line-height:1.35}
+  .zenx-quote-search-list button:hover,.zenx-quote-search-list button.zenx-quote-search-active{background:#e0f2fe}
+  .zenx-quote-search-list .zenx-quote-search-meta{display:block;color:#475569;font-size:13px;margin-top:2px}
+  .zenx-quote-search-empty{padding:10px 12px;color:#475569}
+  </style>
+  <script>
+  (function(){
+    var searchUrl = <?php echo json_encode(html_entity_decode(zen_href_link('zenx_quote', 'zenx_action=product_search'), ENT_QUOTES, 'UTF-8')); ?>;
+    var defaultWaste = <?php echo json_encode(ZenxQuoteManager::qty(ZenxQuoteManager::areaWastePercent())); ?>;
+
+    function estimate(input){
+      var cell = input.closest('td'); if (!cell) return;
+      var est = cell.querySelector('.zenx-quote-area-est'); if (!est) return;
+      var area = parseFloat(input.value) || 0;
+      var coverage = parseFloat(input.getAttribute('data-coverage')) || 0;
+      var wasteInput = cell.querySelector('.zenx-quote-waste-input');
+      var waste = wasteInput ? (parseFloat(wasteInput.value) || 0) : 0;
+      if (area > 0 && coverage > 0) {
+        var cartons = Math.ceil(area * (1 + waste / 100) / coverage - 1e-9);
+        est.textContent = '≈ ' + cartons + ' cartons (' + (cartons * coverage).toFixed(2) + ' sq ft coverage)';
+      } else { est.textContent = ''; }
+    }
+    function bindEstimate(cell){
+      if (!cell) return;
+      var input = cell.querySelector('.zenx-quote-area-input');
+      if (!input || input.dataset.zenxEstimateBound) return;
+      input.dataset.zenxEstimateBound = '1';
+      estimate(input);
+      input.addEventListener('input', function(){ estimate(input); });
+      var waste = cell.querySelector('.zenx-quote-waste-input');
+      if (waste) waste.addEventListener('input', function(){ estimate(input); });
+    }
+    function qtyCell(row){ return row.cells[2]; }
+    function setQtyCell(row, product){
+      var cell = qtyCell(row); if (!cell) return;
+      cell.textContent = '';
+      if (product && product.is_area) {
+        var coverage = parseFloat(product.coverage_sqft) || 0;
+        var mode = parseInt(product.area_mode, 10) || 0;
+        var areaLabel = document.createElement('label');
+        areaLabel.appendChild(document.createTextNode('Square feet to cover *'));
+        areaLabel.appendChild(document.createElement('br'));
+        var area = document.createElement('input');
+        area.type = 'number'; area.name = 'line_area[]'; area.className = 'zenx-quote-area-input';
+        area.step = 'any'; area.min = '0'; area.size = 8; area.required = true;
+        area.placeholder = 'e.g. 500';
+        area.setAttribute('data-coverage', coverage);
+        area.setAttribute('data-mode', mode);
+        areaLabel.appendChild(area);
+        cell.appendChild(areaLabel);
+        var wasteLabel = document.createElement('label');
+        wasteLabel.appendChild(document.createTextNode('Waste %'));
+        wasteLabel.appendChild(document.createElement('br'));
+        var waste = document.createElement('input');
+        waste.type = 'number'; waste.name = 'line_waste[]'; waste.className = 'zenx-quote-waste-input';
+        waste.step = 'any'; waste.min = '0'; waste.max = '50'; waste.size = 5; waste.value = defaultWaste;
+        wasteLabel.appendChild(waste);
+        cell.appendChild(wasteLabel);
+        var qty = document.createElement('input');
+        qty.type = 'hidden'; qty.name = 'line_qty[]'; qty.value = '1';
+        cell.appendChild(qty);
+        var note = document.createElement('span');
+        note.className = 'zenx-quote-area-note';
+        note.textContent = coverage > 0 && mode === 2
+          ? 'Sold by the carton: ' + coverage + ' sq ft per carton.'
+          : (mode === 2 ? 'Sold by the carton — tell us the square feet and we will work out the cartons.' : 'Priced by square foot.');
+        cell.appendChild(note);
+        var est = document.createElement('span');
+        est.className = 'zenx-quote-area-est'; est.setAttribute('aria-live', 'polite');
+        cell.appendChild(est);
+        bindEstimate(cell);
+        area.focus();
+      } else {
+        var label = document.createElement('label');
+        label.appendChild(document.createTextNode('Qty'));
+        label.appendChild(document.createElement('br'));
+        var qtyInput = document.createElement('input');
+        qtyInput.type = 'number'; qtyInput.name = 'line_qty[]';
+        qtyInput.step = 'any'; qtyInput.min = '0'; qtyInput.size = 6; qtyInput.value = '1';
+        label.appendChild(qtyInput);
+        cell.appendChild(label);
+        var areaHidden = document.createElement('input');
+        areaHidden.type = 'hidden'; areaHidden.name = 'line_area[]'; areaHidden.value = '0';
+        cell.appendChild(areaHidden);
+        var wasteHidden = document.createElement('input');
+        wasteHidden.type = 'hidden'; wasteHidden.name = 'line_waste[]'; wasteHidden.value = '';
+        cell.appendChild(wasteHidden);
+        qtyInput.focus();
+        qtyInput.select();
+      }
+    }
+    function initAutocomplete(input){
+      if (!input || input.dataset.zenxAutocompleteBound) return;
+      input.dataset.zenxAutocompleteBound = '1';
+      input.setAttribute('role', 'combobox');
+      input.setAttribute('aria-autocomplete', 'list');
+      input.setAttribute('aria-expanded', 'false');
+      var wrap = input.closest('.zenx-quote-search-wrap') || input.parentNode;
+      var list = document.createElement('ul');
+      list.className = 'zenx-quote-search-list';
+      list.setAttribute('role', 'listbox');
+      list.hidden = true;
+      wrap.appendChild(list);
+      var timer = null, controller = null, results = [], active = -1;
+      function close(){
+        list.hidden = true; list.textContent = ''; results = []; active = -1;
+        input.setAttribute('aria-expanded', 'false');
+      }
+      function row(){ return input.closest('tr'); }
+      function clearSelection(){
+        var r = row(); if (!r) return;
+        var id = r.querySelector('input[name="line_products_id[]"]');
+        var attrs = r.querySelector('input[name="line_attributes[]"]');
+        if (id) id.value = '0';
+        if (attrs) attrs.value = '';
+      }
+      function choose(product){
+        var r = row(); if (!r) return;
+        input.value = product.name || '';
+        var model = r.querySelector('input[name="line_model[]"]');
+        var id = r.querySelector('input[name="line_products_id[]"]');
+        var attrs = r.querySelector('input[name="line_attributes[]"]');
+        if (model) model.value = product.model || '';
+        if (id) id.value = product.products_id || '0';
+        if (attrs) attrs.value = '';
+        close();
+        setQtyCell(r, product);
+      }
+      function render(products){
+        results = products; active = -1; list.textContent = '';
+        if (!products.length) {
+          var empty = document.createElement('li');
+          empty.className = 'zenx-quote-search-empty';
+          empty.textContent = 'No matching product — you can still describe it and send the request.';
+          list.appendChild(empty);
+        } else {
+          products.forEach(function(product, index){
+            var li = document.createElement('li');
+            var button = document.createElement('button');
+            button.type = 'button';
+            button.setAttribute('role', 'option');
+            button.appendChild(document.createTextNode(product.name || ''));
+            var meta = [];
+            if (product.model) meta.push(product.model);
+            if (product.manufacturer) meta.push(product.manufacturer);
+            if (product.is_area) meta.push('enter square feet');
+            if (meta.length) {
+              var span = document.createElement('span');
+              span.className = 'zenx-quote-search-meta';
+              span.textContent = meta.join(' · ');
+              button.appendChild(span);
+            }
+            button.addEventListener('mousedown', function(event){ event.preventDefault(); choose(product); });
+            button.addEventListener('mouseenter', function(){ setActive(index); });
+            li.appendChild(button);
+            list.appendChild(li);
+          });
+        }
+        list.hidden = false;
+        input.setAttribute('aria-expanded', 'true');
+      }
+      function setActive(index){
+        var buttons = list.querySelectorAll('button');
+        if (!buttons.length) return;
+        active = (index + buttons.length) % buttons.length;
+        buttons.forEach(function(button, i){
+          button.classList.toggle('zenx-quote-search-active', i === active);
+        });
+      }
+      input.addEventListener('input', function(){
+        clearSelection();
+        var term = input.value.trim();
+        window.clearTimeout(timer);
+        if (controller) controller.abort();
+        if (term.length < 2) { close(); return; }
+        timer = window.setTimeout(function(){
+          controller = window.AbortController ? new AbortController() : null;
+          fetch(searchUrl + (searchUrl.indexOf('?') === -1 ? '?' : '&') + 'term=' + encodeURIComponent(term), {
+            credentials: 'same-origin',
+            headers: {'Accept': 'application/json'},
+            signal: controller ? controller.signal : undefined
+          }).then(function(response){ return response.ok ? response.json() : {products: []}; })
+            .then(function(data){ render(Array.isArray(data.products) ? data.products : []); })
+            .catch(function(error){ if (!error || error.name !== 'AbortError') close(); });
+        }, 250);
+      });
+      input.addEventListener('keydown', function(event){
+        if (list.hidden) return;
+        if (event.key === 'ArrowDown') { event.preventDefault(); setActive(active + 1); }
+        else if (event.key === 'ArrowUp') { event.preventDefault(); setActive(active - 1); }
+        else if (event.key === 'Enter' && active >= 0 && results[active]) {
+          event.preventDefault(); choose(results[active]);
+        } else if (event.key === 'Escape') { close(); }
+      });
+      input.addEventListener('blur', function(){ window.setTimeout(close, 150); });
+      var r = row();
+      var model = r ? r.querySelector('input[name="line_model[]"]') : null;
+      if (model && !model.dataset.zenxModelBound) {
+        model.dataset.zenxModelBound = '1';
+        model.addEventListener('input', clearSelection);
+      }
+    }
+    document.querySelectorAll('.zenx-quote-product-search').forEach(initAutocomplete);
+    document.querySelectorAll('#zenx-quote-lines tbody tr').forEach(function(row){ bindEstimate(qtyCell(row)); });
+    document.getElementById('zenx-quote-add-line').addEventListener('click', function(){
+      var tbody = document.querySelector('#zenx-quote-lines tbody');
+      var row = tbody.rows[tbody.rows.length - 1].cloneNode(true);
+      row.querySelectorAll('.zenx-quote-search-list').forEach(function(list){ list.remove(); });
+      row.querySelectorAll('input').forEach(function(input){
+        delete input.dataset.zenxAutocompleteBound;
+        delete input.dataset.zenxEstimateBound;
+        delete input.dataset.zenxModelBound;
+        if (input.name === 'line_qty[]' && input.type !== 'hidden') { input.value = '1'; }
+        else if (input.classList.contains('zenx-quote-waste-input')) { input.value = defaultWaste; }
+        else { input.value = input.type === 'hidden' ? '0' : ''; }
+      });
+      var est = row.querySelector('.zenx-quote-area-est'); if (est) est.textContent = '';
+      tbody.appendChild(row);
+      initAutocomplete(row.querySelector('.zenx-quote-product-search'));
+      bindEstimate(qtyCell(row));
+      var search = row.querySelector('.zenx-quote-product-search');
+      if (search) search.focus();
+    });
+  })();
+  </script>
+<?php } ?>
+</div>

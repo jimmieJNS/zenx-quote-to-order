@@ -1,0 +1,26 @@
+.zenx-quote-page .zenx-quote-box{border:1px solid #d9e2ec;border-radius:8px;padding:16px;margin:16px 0;background:#f8fafc}
+.zenx-quote-page label{margin-right:14px}
+.zenx-quote-page input,.zenx-quote-page select,.zenx-quote-page textarea{max-width:100%}
+.zenx-quote-table-wrap{overflow-x:auto}
+.zenx-quote-items{width:100%;min-width:640px}
+.zenx-quote-items .zenx-quote-col-item{width:42%}
+.zenx-quote-items td:first-child{overflow-wrap:break-word}
+.zenx-quote-items input[type="text"]{width:100%}
+@media print{.zenx-quote-noprint,#headerWrapper,#navMainWrapper,#footer,#navBreadCrumb{display:none!important}}
+
+.zenx-quote-actions{display:flex;flex-wrap:wrap;gap:12px;margin:20px 0}
+.zenx-quote-page .zenx-quote-btn{display:inline-flex!important;align-items:center;justify-content:center;min-height:48px;padding:12px 22px!important;border:2px solid #075985!important;border-radius:8px!important;background:#fff!important;color:#075985!important;font-size:16px!important;font-weight:700!important;line-height:1.2!important;text-decoration:none!important;cursor:pointer;box-shadow:0 2px 5px rgba(0,0,0,.18)}
+.zenx-quote-page .zenx-quote-btn:hover,.zenx-quote-page .zenx-quote-btn:focus{background:#e0f2fe!important;color:#0c4a6e!important;text-decoration:none!important;outline:3px solid rgba(14,165,233,.35);outline-offset:2px}
+.zenx-quote-page .zenx-quote-btn-primary{background:#0369a1!important;border-color:#0369a1!important;color:#fff!important}
+.zenx-quote-page .zenx-quote-btn-primary:hover,.zenx-quote-page .zenx-quote-btn-primary:focus{background:#075985!important;color:#fff!important}
+.zenx-quote-page .zenx-quote-btn-danger{background:#fff!important;border-color:#b91c1c!important;color:#b91c1c!important}
+.zenx-quote-page .zenx-quote-btn-danger:hover,.zenx-quote-page .zenx-quote-btn-danger:focus{background:#fef2f2!important;color:#991b1b!important}
+.zenx-quote-page .zenx-quote-btn-large{min-height:56px;padding:15px 28px!important;font-size:18px!important}
+@media(max-width:640px){.zenx-quote-actions .zenx-quote-btn{flex:1 1 100%}}
+.zenx-quote-search-wrap{position:relative}
+.zenx-quote-search-list{position:absolute;z-index:1050;left:0;right:0;top:100%;margin:2px 0 0;padding:0;list-style:none;background:#fff;border:2px solid #0369a1;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.22);max-height:320px;overflow:auto}
+.zenx-quote-search-list li{margin:0;padding:0}
+.zenx-quote-search-list button{display:block;width:100%;text-align:left;background:#fff;border:0;border-bottom:1px solid #e2e8f0;padding:10px 12px;cursor:pointer;color:#0f172a;font-size:15px;line-height:1.35}
+.zenx-quote-search-list button:hover,.zenx-quote-search-list button.zenx-quote-search-active{background:#e0f2fe}
+.zenx-quote-search-list .zenx-quote-search-meta{display:block;color:#475569;font-size:13px;margin-top:2px}
+.zenx-quote-search-empty{padding:10px 12px;color:#475569}
