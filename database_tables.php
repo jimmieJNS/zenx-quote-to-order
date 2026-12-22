@@ -5,3 +5,5 @@ if (!defined('TABLE_ZENX_QUOTE_QUOTES')) define('TABLE_ZENX_QUOTE_QUOTES', DB_PR
 if (!defined('TABLE_ZENX_QUOTE_ITEMS')) define('TABLE_ZENX_QUOTE_ITEMS', DB_PREFIX . 'zenx_quote_items');
 if (!defined('TABLE_ZENX_QUOTE_HISTORY')) define('TABLE_ZENX_QUOTE_HISTORY', DB_PREFIX . 'zenx_quote_history');
 if (!defined('TABLE_ZENX_QUOTE_VERSIONS')) define('TABLE_ZENX_QUOTE_VERSIONS', DB_PREFIX . 'zenx_quote_versions');
+if (!defined('TABLE_ZENX_QUOTE_FORM')) define('TABLE_ZENX_QUOTE_FORM', DB_PREFIX . 'zenx_quote_form');
+if (!defined('TABLE_ZENX_QUOTE_REMINDERS')) define('TABLE_ZENX_QUOTE_REMINDERS', DB_PREFIX . 'zenx_quote_reminders');

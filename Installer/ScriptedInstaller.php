@@ -2,7 +2,7 @@
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
 /**
- * zenX Quote-to-Order & Pay Link installer (v1.0.0).
+ * zenX Quote-to-Order & Pay Link installer (v1.2.13).
  * Creates quote tables, Configuration > zenX Quote-to-Order settings,
  * the Customers > zenX Quotes admin page, and enables the quote
  * order-total adjustment and session-guarded quote shipping
@@ -27,7 +27,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             customer_phone varchar(64) NOT NULL DEFAULT '',
             customer_company varchar(128) NOT NULL DEFAULT '',
             status varchar(32) NOT NULL DEFAULT 'new',
-            fulfillment varchar(16) NOT NULL DEFAULT 'either',
+            fulfillment varchar(32) NOT NULL DEFAULT 'either',
             needed_by date DEFAULT NULL,
             customer_notes text,
             customer_message text,
@@ -35,12 +35,19 @@ class ScriptedInstaller extends ScriptedInstallBase
             subtotal decimal(12,2) NOT NULL DEFAULT 0.00,
             shipping_amount decimal(12,2) NOT NULL DEFAULT 0.00,
             tax_amount decimal(12,2) NOT NULL DEFAULT 0.00,
+            tax_exempt tinyint(1) NOT NULL DEFAULT 0,
+            tax_override tinyint(1) NOT NULL DEFAULT 0,
             discount_amount decimal(12,2) NOT NULL DEFAULT 0.00,
             total decimal(12,2) NOT NULL DEFAULT 0.00,
             deposit_percent decimal(6,2) NOT NULL DEFAULT 0.00,
+            deposit_override tinyint(1) NOT NULL DEFAULT 0,
+            payment_method varchar(32) NOT NULL DEFAULT '',
             due_now decimal(12,2) NOT NULL DEFAULT 0.00,
             expiry_date date DEFAULT NULL,
             reminder_sent tinyint(1) NOT NULL DEFAULT 0,
+            reminder_mode varchar(16) NOT NULL DEFAULT '',
+            reminder_last_sent datetime DEFAULT NULL,
+            reminder_count int(11) NOT NULL DEFAULT 0,
             orders_id int(11) NOT NULL DEFAULT 0,
             date_added datetime DEFAULT NULL,
             last_modified datetime DEFAULT NULL,
@@ -48,6 +55,13 @@ class ScriptedInstaller extends ScriptedInstallBase
             viewed_date datetime DEFAULT NULL,
             accepted_date datetime DEFAULT NULL,
             converted_date datetime DEFAULT NULL,
+            questionnaire mediumtext,
+            photo_path varchar(255) NOT NULL DEFAULT '',
+            photo_name varchar(255) NOT NULL DEFAULT '',
+            shipping_carrier varchar(128) NOT NULL DEFAULT '',
+            fulfillment_location varchar(255) NOT NULL DEFAULT '',
+            fulfillment_note varchar(255) NOT NULL DEFAULT '',
+            fulfillment_meta mediumtext,
             PRIMARY KEY (quote_id),
             UNIQUE KEY idx_quote_number (quote_number),
             KEY idx_customer (customers_id), KEY idx_status (status), KEY idx_expiry (expiry_date)
@@ -66,6 +80,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             unit_basis varchar(16) NOT NULL DEFAULT 'each',
             attributes text,
             note varchar(255) NOT NULL DEFAULT '',
+            taxable tinyint(1) NOT NULL DEFAULT 1,
             PRIMARY KEY (item_id), KEY idx_quote (quote_id), KEY idx_product (products_id)
         ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
         $db->Execute("CREATE TABLE IF NOT EXISTS " . $p . "zenx_quote_history (
@@ -83,6 +98,8 @@ class ScriptedInstaller extends ScriptedInstallBase
         $r = $db->Execute("SHOW COLUMNS FROM " . $p . "zenx_quote_items");
         while (!$r->EOF) { $cols[] = $r->fields['Field']; $r->MoveNext(); }
         $add = [
+            // v1.2.13 per-line taxable flag (labor lines unticked).
+            'taxable' => "tinyint(1) NOT NULL DEFAULT 1",
             'area_sqft' => "decimal(12,2) NOT NULL DEFAULT 0.00",
             'coverage_sqft' => "decimal(10,2) NOT NULL DEFAULT 0.00",
             'waste_percent' => "decimal(6,2) NOT NULL DEFAULT 0.00",
@@ -91,8 +108,91 @@ class ScriptedInstaller extends ScriptedInstallBase
         foreach ($add as $col => $def) {
             if (!in_array($col, $cols, true)) {
                 $db->Execute("ALTER TABLE " . $p . "zenx_quote_items ADD COLUMN " . $col . " " . $def);
+                if ($col === 'taxable') {
+                    // One-time, only when the column is new: lines
+                    // already named like labor/installation start
+                    // unticked so auto tax excludes them. Stored
+                    // quote tax/totals are NOT recalculated here,
+                    // so sent/accepted quotes keep their snapshot.
+                    // Staff can re-tick any line in admin.
+                    $db->Execute("UPDATE " . $p . "zenx_quote_items SET taxable = 0"
+                        . " WHERE LOWER(products_name) REGEXP 'labor|labour'"
+                        . " AND LOWER(products_name) NOT REGEXP 'kit|supplies|supply'");
+                    $db->Execute("UPDATE " . $p . "zenx_quote_items SET taxable = 0"
+                        . " WHERE LOWER(products_name)"
+                        . " REGEXP '^[[:space:]]*(installation|installing|install)([[:space:]]|$)'"
+                        . " AND LOWER(products_name) NOT REGEXP 'kit|supplies|supply|material'");
+                }
             }
         }
+        // Upgrade path: questionnaire columns on pre-existing quotes tables.
+        $qcols = [];
+        $r = $db->Execute("SHOW COLUMNS FROM " . $p . "zenx_quote_quotes");
+        while (!$r->EOF) { $qcols[] = $r->fields['Field']; $r->MoveNext(); }
+        $qadd = [
+            // v1.2.13 auto tax + exempt button state. Existing
+            // quotes default exempt=0 / override=0 and keep their
+            // stored tax exactly; nothing is recalculated here.
+            'tax_exempt' => "tinyint(1) NOT NULL DEFAULT 0",
+            'tax_override' => "tinyint(1) NOT NULL DEFAULT 0",
+            'deposit_override' => "tinyint(1) NOT NULL DEFAULT 0",
+            // v1.2.7 payment choice + service-fee disclosure.
+            'payment_method' => "varchar(32) NOT NULL DEFAULT ''",
+            'questionnaire' => "mediumtext",
+            'photo_path' => "varchar(255) NOT NULL DEFAULT ''",
+            'photo_name' => "varchar(255) NOT NULL DEFAULT ''",
+            // v1.2.4 fulfillment types + rating panel.
+            'shipping_carrier' => "varchar(128) NOT NULL DEFAULT ''",
+            'fulfillment_location' => "varchar(255) NOT NULL DEFAULT ''",
+            'fulfillment_note' => "varchar(255) NOT NULL DEFAULT ''",
+            'fulfillment_meta' => "mediumtext",
+            // v1.2.8 expiry reminders + follow-up.
+            'reminder_mode' => "varchar(16) NOT NULL DEFAULT ''",
+            'reminder_last_sent' => "datetime DEFAULT NULL",
+            'reminder_count' => "int(11) NOT NULL DEFAULT 0",
+        ];
+        foreach ($qadd as $col => $def) {
+            if (!in_array($col, $qcols, true)) {
+                $db->Execute("ALTER TABLE " . $p . "zenx_quote_quotes ADD COLUMN " . $col . " " . $def);
+            }
+        }
+        // v1.2.4: fulfillment type values outgrow varchar(16) headroom.
+        $r = $db->Execute("SHOW COLUMNS FROM " . $p . "zenx_quote_quotes LIKE 'fulfillment'");
+        if (!$r->EOF && stripos((string)$r->fields['Type'], 'varchar(32)') === false) {
+            $db->Execute("ALTER TABLE " . $p . "zenx_quote_quotes"
+                . " MODIFY fulfillment varchar(32) NOT NULL DEFAULT 'either'");
+        }
+        // Form builder definition (one row, form_id = 1). Seeded by
+        // seedFormDefinition(): generic preset on a fresh install,
+        // the store's existing questionnaire on upgrade.
+        $db->Execute("CREATE TABLE IF NOT EXISTS " . $p . "zenx_quote_form (
+            form_id int(11) NOT NULL DEFAULT 1,
+            definition mediumtext,
+            last_modified datetime DEFAULT NULL,
+            PRIMARY KEY (form_id)
+        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+        // v1.2.2 terms recalc for existing quotes (stored due_now
+        // only; sent version snapshots and accepted/converted terms
+        // are untouched): materials only = full total, installation
+        // = install deposit % (config if set, else 50).
+        $installPct = 50.0;
+        $cfgR = $db->Execute("SELECT configuration_value FROM " . $p
+            . "configuration WHERE configuration_key = 'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT' LIMIT 1");
+        if (!$cfgR->EOF && (float)$cfgR->fields['configuration_value'] > 0) {
+            $installPct = min(100.0, (float)$cfgR->fields['configuration_value']);
+        }
+        $fullPay = true;
+        $cfgR = $db->Execute("SELECT configuration_value FROM " . $p
+            . "configuration WHERE configuration_key = 'ZENX_QUOTE_MATERIALS_ONLY_FULL_PAY' LIMIT 1");
+        if (!$cfgR->EOF) $fullPay = $cfgR->fields['configuration_value'] === 'true';
+        if ($fullPay) {
+            $db->Execute("UPDATE " . $p . "zenx_quote_quotes SET due_now = total"
+                . " WHERE deposit_override = 0 AND status NOT IN ('accepted','converted')"
+                . " AND questionnaire LIKE '%\"install_choice\":\"materials_only\"%'");
+        }
+        $db->Execute("UPDATE " . $p . "zenx_quote_quotes SET due_now = ROUND(total * " . $installPct . " / 100, 2)"
+            . " WHERE deposit_override = 0 AND status NOT IN ('accepted','converted')"
+            . " AND questionnaire LIKE '%\"install_choice\":\"install\"%'");
         $db->Execute("CREATE TABLE IF NOT EXISTS " . $p . "zenx_quote_versions (
             version_id int(11) NOT NULL AUTO_INCREMENT,
             quote_id int(11) NOT NULL DEFAULT 0,
@@ -103,6 +203,53 @@ class ScriptedInstaller extends ScriptedInstallBase
             date_added datetime DEFAULT NULL,
             PRIMARY KEY (version_id), KEY idx_quote (quote_id)
         ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+        // v1.2.8: reminder log — one row per automatic threshold /
+        // expired notice per quote per expiry date (unique key is
+        // the dedupe), plus manual sends (expiry_date NULL so staff
+        // can send more than one).
+        $db->Execute("CREATE TABLE IF NOT EXISTS " . $p . "zenx_quote_reminders (
+            reminder_id int(11) NOT NULL AUTO_INCREMENT,
+            quote_id int(11) NOT NULL DEFAULT 0,
+            kind varchar(16) NOT NULL DEFAULT 'auto',
+            threshold_key varchar(32) NOT NULL DEFAULT '',
+            expiry_date date DEFAULT NULL,
+            email_to varchar(255) NOT NULL DEFAULT '',
+            admin_id int(11) NOT NULL DEFAULT 0,
+            date_added datetime DEFAULT NULL,
+            PRIMARY KEY (reminder_id),
+            UNIQUE KEY idx_dedupe (quote_id, threshold_key, expiry_date),
+            KEY idx_quote (quote_id)
+        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+    }
+
+
+    /**
+     * Seed the form-builder definition if none is saved yet.
+     * Fresh install: the neutral Generic quote preset (no trade
+     * assumed). Upgrade: the questionnaire the store already asks,
+     * rebuilt from its Ask:* / fulfillment-label settings, so the
+     * popup renders and stores identically until the shop edits it
+     * in Customers > zenX Quotes > Form builder.
+     */
+    private function seedFormDefinition(bool $isUpgrade): void
+    {
+        global $db;
+        $p = defined('DB_PREFIX') ? DB_PREFIX : '';
+        $r = $db->Execute("SELECT form_id FROM " . $p . "zenx_quote_form WHERE form_id = 1 LIMIT 1");
+        if (!$r->EOF) return;
+        $manager = __DIR__ . '/../catalog/includes/classes/ZenxQuoteManager.php';
+        if (!class_exists('ZenxQuoteManager') && file_exists($manager)) {
+            require_once $manager;
+        }
+        if (!class_exists('ZenxQuoteManager')) return;
+        $definition = $isUpgrade
+            ? ZenxQuoteManager::legacyFormDefinition()
+            : ZenxQuoteManager::formPresets()['generic']['definition'];
+        [$clean, $error] = ZenxQuoteManager::sanitizeFormDefinition($definition);
+        if ($error !== '' || $clean === null) return;
+        $db->Execute("INSERT INTO " . $p . "zenx_quote_form"
+            . " (form_id, definition, last_modified) VALUES (1, '"
+            . zen_db_input((string)json_encode($clean)) . "', NOW())");
     }
 
     private function installSettings(): void
@@ -113,26 +260,116 @@ class ScriptedInstaller extends ScriptedInstallBase
             'visible' => 1,
         ]);
         $bool = "zen_cfg_select_option(['true', 'false'], ";
+        // Seed the quote service fee from checkout's payment-module
+        // fee (first percentage) so the quote discloses exactly what
+        // checkout charges; 0 when checkout has no such fee.
+        $seedFeePct = '0';
+        global $db;
+        $p = defined('DB_PREFIX') ? DB_PREFIX : '';
+        $feeR = $db->Execute("SELECT configuration_value FROM " . $p
+            . "configuration WHERE configuration_key = 'MODULE_ORDER_TOTAL_PAYMENTMODULEFEE_FEE' LIMIT 1");
+        if (!$feeR->EOF) {
+            foreach (explode(',', (string)$feeR->fields['configuration_value']) as $feePart) {
+                $feePart = trim($feePart);
+                if (substr($feePart, -1) === '%' && (float)$feePart > 0) {
+                    $seedFeePct = (string)(float)$feePart;
+                    break;
+                }
+            }
+        }
         $settings = [
             'ZENX_QUOTE_ENABLED' => ['Quotes Enabled', 'true', 'Allow customers to request quotes online.', $bool],
             'ZENX_QUOTE_BUTTON_MODE' => ['Request a Quote Button', 'product_cart', 'Where the button shows: product pages and cart, product only, cart only, or off.', "zen_cfg_select_option(['product_cart', 'product', 'cart', 'off'], "],
-            'ZENX_QUOTE_BUTTON_PLACEMENT' => ['Product Button Placement', 'beside', 'beside = next to Add to Cart; replace = hide Add to Cart and show only Request a Quote.', "zen_cfg_select_option(['beside', 'replace'], "],
+            'ZENX_QUOTE_BUTTON_PLACEMENT' => ['Product Button Placement', 'beside', 'beside = under the product-help/Questions line if the template provides the #zenxProductHelp anchor, otherwise next to Add to Cart; questions = under that line only (falls back beside Add to Cart); above_cart / below_cart = before/after the Add to Cart area; below_price = under the price; replace = hide Add to Cart; custom = inside the element matching Button Custom Selector (falls back beside Add to Cart if absent).', "zen_cfg_select_option(['beside', 'questions', 'above_cart', 'below_cart', 'below_price', 'replace', 'custom'], "],
+            'ZENX_QUOTE_BUTTON_CUSTOM_SELECTOR' => ['Button Custom Selector', '#zenxQuoteButtonPlaceholder', 'CSS selector for custom placement: put an empty element with this id/class in your template where the button should appear, e.g. <div id="zenxQuoteButtonPlaceholder"></div>.', null],
+            'ZENX_QUOTE_BUTTON_CSS_CLASS' => ['Button Extra CSS Class', '', 'Optional extra CSS class(es) added to the quote button (it always carries zenx-quote-btn) for template styling.', null],
             'ZENX_QUOTE_BUTTON_SCOPE' => ['Product Button Scope', 'all', 'all products, or only Call for Price products.', "zen_cfg_select_option(['all', 'call_for_price'], "],
-            'ZENX_QUOTE_BUTTON_CATEGORIES' => ['Button Category IDs', '', 'Optional comma list of master category IDs; blank = all categories.', null],
+            'ZENX_QUOTE_BUTTON_LABEL' => ['Button Label', 'Request a Quote', 'Text on the product-page quote button.', null],
+            'ZENX_QUOTE_BUTTON_CATEGORIES' => ['Button Category IDs', '', 'Optional comma list of category IDs; the button shows on products whose master category is inside these category trees (a top category covers all descendants). Blank = all categories.', null],
+            'ZENX_QUOTE_BUTTON_EXCLUDE_CATEGORIES' => ['Button Excluded Category IDs', '', 'Optional comma list of category IDs whose trees never show the button (e.g. an accessories category).', null],
+            'ZENX_QUOTE_BUTTON_EXCLUDE_CATEGORY_NAMES' => ['Button Excluded Category Names', '', 'Optional comma list of words; the button is hidden when any category in the product master-category path contains one (e.g. Accessories hides every Accessories subcategory).', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_ENABLED' => ['Popup Questionnaire', 'false', 'Off (default on a fresh install): button opens the generic full quote form. On: clicking the button opens the popup questionnaire. Build its questions in Customers > zenX Quotes > Form builder (presets: Flooring, Generic, Blank; add/edit/reorder/disable, conditional follow-ups, import/export).', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_CATEGORIES' => ['Questionnaire Category IDs', '', 'Optional comma list of category trees where the popup opens. Blank = wherever the button shows. Products with the button outside these trees use the full quote form (e.g. popup on one department only, button + full form elsewhere).', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_TITLE' => ['Questionnaire Title', 'Request a Quote', 'Popup heading.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_INTRO' => ['Questionnaire Intro', '', 'Popup intro text. Blank = default wording (estimate only, pricing confirmed by the store).', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_SIZE' => ['Question Label: Size', '', 'Heading/label wording for the size question. Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_CURRENT_FLOOR' => ['Question Label: Current Floor', '', 'Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_INSTALL' => ['Question Label: Installation', '', 'Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_STAIRS' => ['Question Label: Stairs', '', 'Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_TRANSITIONS' => ['Question Label: Transitions', '', 'Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_LOCATION' => ['Question Label: Town / City', '', 'Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_PHOTO' => ['Question Label: Photo', '', 'Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_NOTES' => ['Question Label: Notes', '', 'Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_SIZE' => ['Ask: Size / Area', 'false', 'Ask length x width or total square feet with waste/overage and estimated boxes. Trade-specific; off by default.', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_CURRENT_FLOOR' => ['Ask: Current Floor', 'false', 'Ask what floor is there now (carpet/tile/vinyl/wood/concrete/other).', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_INSTALL' => ['Ask: Installation vs Materials Only', 'false', 'Ask whether to quote installation, materials only, or not sure.', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_STAIRS' => ['Ask: Stairs', 'false', 'Ask whether there are stairs, and how many steps.', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_TRANSITIONS' => ['Ask: Transitions / Moldings', 'false', 'Ask whether transitions / moldings are needed.', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT' => ['Ask: How Do You Want to Get It?', 'true', 'Ask pickup at store, delivery to job site, ship it (freight), or not sure yet — for installation and materials-only alike, nothing preselected. With Ask: Town / ZIP also on, delivery/ship require the delivery town + ZIP, pickup asks only an optional town (no ZIP), and not sure makes town/ZIP optional.', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_LABEL' => ['Fulfillment Question Label', 'How do you want to get it?', 'Popup heading for the fulfillment question. Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_PICKUP_LABEL' => ['Fulfillment Pickup Label', 'Pickup at store', 'Popup label for the pickup choice. Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_LABEL' => ['Fulfillment Delivery Label', 'Delivery to job site', 'Popup label for the delivery choice. Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_SHIP_LABEL' => ['Fulfillment Ship Label', 'Ship it (freight)', 'Popup label for the ship-it choice. Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_NOT_SURE_LABEL' => ['Fulfillment Not Sure Label', 'Not sure yet', 'Popup label for the not-sure choice. Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_LOCATION' => ['Ask: Town / ZIP', 'true', 'Ask for the project town/city and ZIP code. With the fulfillment question on, this pair becomes the delivery town/ZIP (required for delivery/ship, optional town only for pickup).', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_PHOTO' => ['Ask: Project Photo (Camera / Upload)', 'true', 'Allow an optional project photo: customers can snap one with their phone camera or upload a picture (images only, re-encoded, stored under images/zenx_quote_photos with script execution denied).', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_NOTES' => ['Ask: Notes', 'true', 'Show the optional notes box on the popup.', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_PHOTO_MAX_MB' => ['Project Photo Max Size (MB)', '5', 'Largest project photo accepted (camera snap or upload).', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_MIN_SECONDS' => ['Popup Spam Minimum Fill Seconds', '3', 'Popup submissions faster than this many seconds after the product page loaded are rejected (with the honeypot field, this stops most bots without a captcha). 0 = off.', null],
             'ZENX_QUOTE_ALLOW_GUEST' => ['Allow Guest Requests', 'true', 'Let guests request a quote with name + email (no account needed).', $bool],
             'ZENX_QUOTE_REQUIRE_PHONE' => ['Require Phone Number', 'false', 'Require a phone number on quote requests.', $bool],
             'ZENX_QUOTE_DEFAULT_EXPIRY_DAYS' => ['Default Quote Validity (days)', '14', 'Days a sent quote stays valid. 0 = no expiry.', null],
-            'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT' => ['Default Deposit %', '0', 'Deposit due on acceptance, as a percent of the total. 0 or 100 = full amount due.', null],
-            'ZENX_QUOTE_REMINDER_DAYS' => ['Expiry Reminder (days before)', '3', 'Email a reminder this many days before a sent quote expires. 0 = off.', null],
+            'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT' => ['Default Deposit %', '0', 'Deposit due on acceptance when the customer is not sure about installation or did not answer, as a percent of the total. Staff can select a different % per quote. 0 or 100 = full amount due.', null],
+            'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT' => ['Installation Deposit %', '50', 'When installation is included, this percent is due now and the balance is due on completion.', null],
+            'ZENX_QUOTE_MATERIALS_ONLY_FULL_PAY' => ['Materials Only Paid in Full', 'true', 'When the customer chooses materials only (pickup, delivery or ship, no installation), the full total is due up front instead of a deposit. Staff can override per quote.', $bool],
+            'ZENX_QUOTE_TAX_MODE' => ['Quote Tax Mode', 'manual', 'manual (default) = staff type the Tax amount on each quote, as before. auto = the Tax box prefills and recalculates live at the Quote Tax Rate % below on new/draft quotes; typing in the Tax box overrides it (Recalculate returns to auto), and the Tax Exempt button zeroes it. Sent/accepted quotes are never auto-recalculated. Fresh installs start manual so nothing changes until the shop sets a rate and switches to auto.', "zen_cfg_select_option(['manual', 'auto'], "],
+            'ZENX_QUOTE_TAX_RATE_PERCENT' => ['Quote Tax Rate %', '0', 'Auto-tax rate, e.g. 7 for 7%. Taxable base = taxable lines subtotal minus discount. Labor/installation lines are excluded by unticking their Taxable box on the quote (a new line named like labor starts unticked). Set this to your local rate; 0 = auto tax is always $0.', null],
+            'ZENX_QUOTE_TAX_ON_SHIPPING' => ['Tax On Shipping', 'false', 'Add the shipping/delivery amount to the auto-tax base. Leave No unless your checkout taxes shipping (shipping module tax class set) — match checkout so quote tax and order tax agree.', $bool],
+            'ZENX_QUOTE_PAYMENT_FEE_PERCENT' => ['Payment Service Fee %', $seedFeePct, 'Service fee added when the customer pays by a fee payment choice (below), shown on the quote page, email and PDF before acceptance so checkout is never a surprise. Basis matches checkout: subtotal + shipping - discount, tax excluded; on a deposit quote only the deposit share is charged now. Seeded from the checkout payment-module fee when present. 0 = no fee disclosure or payment choice required.', null],
+            'ZENX_QUOTE_PAYMENT_METHODS' => ['Payment Choices', '', 'How-will-you-be-paying choices on the quote page as key|Label pairs separated by commas. Blank = Credit card, PayPal, Cash, Check, Zelle, Debit card, House Credit. The customer must pick one before accepting when a service fee is set; staff can preset it per quote.', null],
+            'ZENX_QUOTE_PAYMENT_FEE_METHODS' => ['Payment Choices With Service Fee', 'credit_card,paypal', 'Keys of the payment choices that carry the service fee, comma separated. Every other choice is shown as no service fee.', null],
+            'ZENX_QUOTE_REMINDER_MODE' => ['Reminder Mode', 'auto', 'auto = expiry reminders and the daily follow-up digest send themselves on the daily check (admin quotes page load, or the cron script). manual = nothing sends itself; staff work the Needs follow-up list and tap Send reminder now per quote. off = no automatic reminders or digest. The per-quote Send reminder now button always works in every mode, and each quote can override this mode (Auto / Manual only / Off) on its detail page.', "zen_cfg_select_option(['auto', 'manual', 'off'], "],
+            'ZENX_QUOTE_REMINDER_DAYS' => ['Expiry Reminder Schedule (days before)', '3,1', 'Comma list of days before expiry to email the customer a friendly reminder, e.g. 3,1 = three days before and the day before. Each threshold sends once per quote; resending/revising re-arms the schedule. Blank or 0 = no threshold reminders.', null],
+            'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE' => ['Expired Notice', 'true', 'In Auto mode, email the customer once after a sent/viewed quote expires (then no more reminders for that quote). The quote is marked Expired either way.', $bool],
+            'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS' => ['Follow-up After (days since sent)', '3', 'A sent/viewed quote with no answer joins the Needs follow-up list (and the daily digest) this many days after it was sent, or sooner when it is about to expire. Recently expired quotes stay on the list for 30 days.', null],
+            'ZENX_QUOTE_REMINDER_DIGEST' => ['Daily Follow-up Digest', 'true', 'In Auto mode, email one summary per day of quotes needing follow-up, expiring soon and recently expired. Only sent when the list is not empty. Manual mode shows the list in admin only; Off sends nothing.', $bool],
+            'ZENX_QUOTE_REMINDER_DIGEST_EMAIL' => ['Digest Email', '', 'Where the daily follow-up digest goes. Blank = Admin Notification Email, else the store owner email.', null],
+            'ZENX_QUOTE_REMINDER_FROM_NAME' => ['Reminder From Name', '', 'Name reminders are signed with. Blank = store name.', null],
+            'ZENX_QUOTE_REMINDER_LAST_RUN' => ['Reminder Last Run (internal)', '', 'Internal: date the daily reminder check last ran. Do not edit.', null],
+            'ZENX_QUOTE_REMINDER_DIGEST_LAST' => ['Digest Last Sent (internal)', '', 'Internal: date the follow-up digest last sent. Do not edit.', null],
             'ZENX_QUOTE_TERMS' => ['Quote Terms', '', 'Terms shown on the quote page, PDF and quote email (optional).', null],
             'ZENX_QUOTE_EMAIL_CUSTOMER' => ['Email Customer on Updates', 'true', 'Email the customer when a quote is received, sent, reminded and converted.', $bool],
             'ZENX_QUOTE_EMAIL_ADMIN' => ['Email Admin on Quote Activity', 'true', 'Email the store on new requests, acceptances, declines and questions.', $bool],
             'ZENX_QUOTE_ADMIN_EMAIL' => ['Admin Notification Email', '', 'Where quote notices go. Blank = store owner email.', null],
-            'ZENX_QUOTE_AREA_ENABLED' => ['Area (Square Foot) Quoting', 'true', 'For products under the area categories below, ask square feet to cover instead of qty and convert to whole cartons using coverage.', $bool],
-            'ZENX_QUOTE_AREA_CATEGORIES' => ['Area Category IDs', '', 'Comma list of category IDs (e.g. your Flooring category). Products under these with carton coverage, or a flooring calculator mode, are quoted by square feet. Blank = off.', null],
+            'ZENX_QUOTE_AREA_ENABLED' => ['Area (Square Foot) Quoting', 'false', 'For products under the area categories below, ask square feet to cover instead of qty and convert to whole cartons using coverage.', $bool],
+            'ZENX_QUOTE_AREA_CATEGORIES' => ['Area Category IDs', '', 'Comma list of category IDs for area-quoted products. Products under these with carton coverage are quoted by square feet. Blank = off.', null],
             'ZENX_QUOTE_AREA_WASTE_PERCENT' => ['Area Waste %', '5', 'Default waste/overage added to the square feet before converting to cartons. Customers can adjust it on the request.', null],
             'ZENX_QUOTE_AREA_PRICE_BASIS' => ['Area Catalog Price Basis', 'per_sqft', 'per_sqft = catalog price is per square foot (carton price = price x coverage); per_carton = catalog price is already per carton.', "zen_cfg_select_option(['per_sqft', 'per_carton'], "],
+            'ZENX_QUOTE_FULFILLMENT_TYPES' => ['Admin Fulfillment Types', '', 'Which fulfillment types staff can pick on a quote, and their labels, as key|Label pairs separated by commas. Keys: pickup, local_delivery, ship_parcel, ship_freight, vendor_pickup, job_site. Blank = all six with default labels (Pickup at store, Local delivery, Ship parcel, Ship freight, Vendor pickup, Installation job site). Omit a key to hide that type.', null],
+            'ZENX_QUOTE_RATING_ENABLED' => ['Live Parcel/Freight Rating Panel', 'true', 'On a quote set to Ship parcel or Ship freight, show a Get rates panel in admin that rates the quote lines through zenX Elite Shipper (its ShipStation or direct carrier/freight accounts) right there. Quote only, nothing is booked; picking a rate fills the shipping amount and carrier/service, and the amount stays editable by hand. Without Elite Shipper installed the panel explains that and manual pricing is unaffected.', $bool],
+            'ZENX_QUOTE_RATING_DEFAULT_STATE' => ['Rating Destination State Default', '', 'Two-letter state prefilled in the rating panel destination (the customer popup asks town/ZIP only). Blank = staff type it each time.', null],
+            'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS' => ['Vendor Pickup Locations', '', 'One vendor pickup location per line, offered as suggestions on vendor-pickup quotes (staff can always type a different one). Blank = no suggestions.', null],
         ];
+        // Upgrade: widen the placement choices on existing installs
+        // without touching the shop's chosen value.
+        global $db;
+        $p = defined('DB_PREFIX') ? DB_PREFIX : '';
+        $db->Execute("UPDATE " . $p . "configuration SET set_function = \"zen_cfg_select_option(['beside', 'questions', 'above_cart', 'below_cart', 'below_price', 'replace', 'custom'], \", configuration_description = 'beside = under the product-help/Questions line if the template provides the #zenxProductHelp anchor, otherwise next to Add to Cart; questions = under that line only (falls back beside Add to Cart); above_cart / below_cart = before/after the Add to Cart area; below_price = under the price; replace = hide Add to Cart; custom = inside the element matching Button Custom Selector (falls back beside Add to Cart if absent).' WHERE configuration_key = 'ZENX_QUOTE_BUTTON_PLACEMENT'");
+        // v1.2.8: the reminder schedule is now a list. A legacy
+        // single number (e.g. 3) gains the day-before reminder
+        // (3,1); 0 (off) and 1 stay as they are.
+        $legacy = $db->Execute("SELECT configuration_value FROM " . $p
+            . "configuration WHERE configuration_key = 'ZENX_QUOTE_REMINDER_DAYS' LIMIT 1");
+        if (!$legacy->EOF) {
+            $value = trim((string)$legacy->fields['configuration_value']);
+            if (preg_match('/^\\d+$/', $value) && (int)$value > 1) {
+                $db->Execute("UPDATE " . $p . "configuration SET configuration_value = '"
+                    . (int)$value . ",1' WHERE configuration_key = 'ZENX_QUOTE_REMINDER_DAYS'");
+            }
+            $db->Execute("UPDATE " . $p . "configuration SET configuration_title = 'Expiry Reminder Schedule (days before)',"
+                . " configuration_description = 'Comma list of days before expiry to email the customer a friendly reminder, e.g. 3,1 = three days before and the day before. Each threshold sends once per quote; resending/revising re-arms the schedule. Blank or 0 = no threshold reminders.'"
+                . " WHERE configuration_key = 'ZENX_QUOTE_REMINDER_DAYS'");
+        }
         $sort = 1;
         foreach ($settings as $key => [$title, $default, $description, $setFunction]) {
             $properties = [
@@ -169,7 +406,7 @@ class ScriptedInstaller extends ScriptedInstallBase
         global $db;
         $configTable = defined('TABLE_CONFIGURATION') ? TABLE_CONFIGURATION : (defined('DB_PREFIX') ? DB_PREFIX : '') . 'configuration';
         $keys = [
-            'MODULE_ORDER_TOTAL_ZENX_QUOTE_STATUS' => ['Enable zenX Quote Adjustment', 'true', 'Adjusts checkout total to the accepted quote amount due. Inert without an accepted quote in the session.', "zen_cfg_select_option(['true', 'false'], "],
+            'MODULE_ORDER_TOTAL_ZENX_QUOTE_STATUS' => ['Enable Quote Adjustment', 'true', 'Adjusts checkout total to the accepted quote amount due. Inert without an accepted quote in the session.', "zen_cfg_select_option(['true', 'false'], "],
             'MODULE_ORDER_TOTAL_ZENX_QUOTE_SORT_ORDER' => ['Sort Order', '850', 'Sort order of display.', null],
         ];
         foreach ($keys as $key => [$title, $default, $description, $setFunction]) {
@@ -263,6 +500,7 @@ class ScriptedInstaller extends ScriptedInstallBase
     protected function executeInstall()
     {
         $this->createTables();
+        $this->seedFormDefinition(false);
         $this->installSettings();
         $this->registerAdminPage();
         $this->installOrderTotalModule();
@@ -272,6 +510,7 @@ class ScriptedInstaller extends ScriptedInstallBase
     protected function executeUpgrade($oldVersion = null)
     {
         $this->createTables();
+        $this->seedFormDefinition(true);
         $this->installSettings();
         $this->registerAdminPage();
         $this->installOrderTotalModule();

@@ -25,49 +25,128 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
 .zenx-quote-page .zenx-quote-btn-danger:hover,.zenx-quote-page .zenx-quote-btn-danger:focus{background:#fef2f2!important;color:#991b1b!important}
 .zenx-quote-page .zenx-quote-btn-large{min-height:56px;padding:15px 28px!important;font-size:18px!important}
 @media(max-width:640px){.zenx-quote-actions .zenx-quote-btn{flex:1 1 100%}}
+
+.zenx-quote-pill{display:inline-block;padding:2px 11px;border-radius:999px;background:#e8eef5;color:#1b3a5c;font-size:13px;font-weight:700;vertical-align:middle}
+.zenx-quote-pill-new{background:#fde68a;color:#78350f}
+.zenx-quote-pill-sent,.zenx-quote-pill-viewed{background:#bfdbfe;color:#1e3a8a}
+.zenx-quote-pill-accepted,.zenx-quote-pill-converted{background:#bbf7d0;color:#14532d}
+.zenx-quote-pill-declined,.zenx-quote-pill-cancelled{background:#fecaca;color:#7f1d1d}
+.zenx-quote-pill-expired{background:#e9d5ff;color:#581c87}
+.zenx-quote-answers{display:grid;grid-template-columns:minmax(160px,260px) 1fr;gap:0;margin:8px 0}
+.zenx-quote-answers dt{font-weight:700;padding:8px 14px 8px 0;border-bottom:1px solid #d9e2ec}
+.zenx-quote-answers dd{margin:0;padding:8px 0;border-bottom:1px solid #d9e2ec;overflow-wrap:break-word}
+.zenx-quote-photo{max-width:420px;width:100%;height:auto;border:1px solid #cbd5e1;border-radius:8px}
+.zenx-quote-totals{max-width:420px;margin:16px 0 16px auto;border:1px solid #d9e2ec;border-radius:8px;padding:12px 16px;background:#f8fafc}
+.zenx-quote-totals>div{display:flex;justify-content:space-between;gap:18px;padding:5px 0}
+.zenx-quote-payment{border:1px solid #d9e2ec;border-radius:8px;padding:12px 16px;margin:12px 0}
+.zenx-quote-payment-choice{display:flex;gap:8px;align-items:flex-start;padding:6px 0;cursor:pointer}
+.zenx-quote-total-row{border-top:2px solid #075985;font-size:18px;margin-top:6px;padding-top:10px!important}
+@media(max-width:640px){
+ .zenx-quote-answers{grid-template-columns:1fr}
+ .zenx-quote-answers dt{padding-bottom:0;border-bottom:0}
+ .zenx-quote-answers dd{padding-top:2px}
+ .zenx-quote-totals{max-width:none;margin-left:0}
+ .zenx-quote-items{min-width:0}
+ .zenx-quote-table-wrap{overflow-x:visible}
+ .zenx-quote-view-items,.zenx-quote-view-items tbody,.zenx-quote-view-items tr,.zenx-quote-view-items td{display:block;width:100%;box-sizing:border-box}
+ .zenx-quote-view-items thead{display:none}
+ .zenx-quote-view-items tr{border:1px solid #d9e2ec;border-radius:8px;padding:10px 14px;margin:0 0 12px;background:#fff}
+ .zenx-quote-view-items td{border:0!important;padding:4px 0!important}
+ .zenx-quote-view-items td.zenx-quote-cell-item{font-weight:600;padding-bottom:8px!important}
+ .zenx-quote-view-items td[data-label]{display:flex;justify-content:space-between;gap:18px;text-align:right}
+ .zenx-quote-view-items td[data-label]::before{content:attr(data-label);font-weight:700;text-align:left;color:#334155}
+ .zenx-quote-view-items td.zenx-quote-cell-amount{font-weight:700;font-size:17px;border-top:1px solid #d9e2ec!important;margin-top:4px;padding-top:8px!important}
+}
+@media print{.zenx-quote-box,.zenx-quote-totals{background:#fff;border-color:#999}.zenx-quote-pill{border:1px solid #666;background:#fff;color:#000}}
 </style>
 <div class="centerColumn zenx-quote-page">
 <?php if (!empty($zenxQuoteError)) { ?><div class="alert alert-danger" role="alert"><?php echo $e($zenxQuoteError); ?></div><?php } ?>
 <?php if (!empty($zenxQuoteNotice)) { ?><div class="alert alert-success" role="alert"><?php echo $e($zenxQuoteNotice); ?></div><?php } ?>
 
-<?php if ($zenxQuoteView === 'view' && $zenxQuote) { $q = $zenxQuote; $t = ZenxQuoteManager::totals($q, $zenxQuoteItems); ?>
+<?php if ($zenxQuoteView === 'view' && $zenxQuote) { $q = $zenxQuote; $t = ZenxQuoteManager::totals($q, $zenxQuoteItems);
+  $zqUnpriced = in_array($q['status'], ['new', 'draft'], true);
+  $zqPairs = ZenxQuoteManager::questionnairePairs($q);
+  $zqPhoto = ZenxQuoteManager::photoUrl($q);
+  $zqFulfillment = ZenxQuoteManager::fulfillmentLabel($q);
+  $zqFulfillmentType = ZenxQuoteManager::normalizeFulfillment($q['fulfillment'] ?? 'either');
+  $zqFulfillmentDetail = ZenxQuoteManager::fulfillmentDetail($q);
+  $zqLocation = ZenxQuoteManager::locationText($q); ?>
   <h1>Quote <?php echo $e($q['quote_number']); ?></h1>
-  <p><strong><?php echo $e($storeName); ?></strong> &middot; Status: <strong><?php echo $e(ZenxQuoteManager::statusLabel((string)$q['status'])); ?></strong>
-  <?php if ((int)$q['orders_id'] > 0) { ?> &middot; Order #<?php echo (int)$q['orders_id']; ?><?php } ?>
-  <?php if (trim((string)($q['expiry_date'] ?? '')) !== '' && $q['expiry_date'] !== '0000-00-00') { ?>
-    &middot; Valid until <?php echo $e(date('F j, Y', strtotime((string)$q['expiry_date']))); ?><?php } ?></p>
-  <p>Prepared for <?php echo $e($q['customer_name']); ?> (<?php echo $e($q['customer_email']); ?>)
-  <?php if ($q['customer_company'] !== '') { ?> &middot; <?php echo $e($q['customer_company']); } ?>
-  &middot; <?php echo $e(ucfirst((string)$q['fulfillment'])); ?></p>
+  <div class="zenx-quote-box zenx-quote-head">
+    <p><strong><?php echo $e($storeName); ?></strong>
+    <span class="zenx-quote-pill zenx-quote-pill-<?php echo $e($q['status']); ?>"><?php echo $e(ZenxQuoteManager::statusLabel((string)$q['status'])); ?></span>
+    <?php if ((int)$q['orders_id'] > 0) { ?> <span class="zenx-quote-pill">Order #<?php echo (int)$q['orders_id']; ?></span><?php } ?></p>
+    <dl class="zenx-quote-answers">
+      <dt>Prepared for</dt><dd><?php echo $e($q['customer_name']); ?> (<?php echo $e($q['customer_email']); ?>)<?php if ($q['customer_company'] !== '') { ?> &middot; <?php echo $e($q['customer_company']); } ?></dd>
+      <dt>How to get it</dt><dd><?php echo $e($zqFulfillment); ?><?php if ($zqFulfillmentDetail !== '') { ?> — <?php echo $e($zqFulfillmentDetail); } ?><?php if ($zqLocation !== '' && in_array($zqFulfillmentType, ['local_delivery', 'ship_parcel', 'ship_freight', 'job_site'], true)) { ?> — <?php echo $e($zqLocation); } ?></dd>
+      <?php if (trim((string)($q['expiry_date'] ?? '')) !== '' && $q['expiry_date'] !== '0000-00-00') { ?>
+      <dt>Valid until</dt><dd><?php echo $e(date('F j, Y', strtotime((string)$q['expiry_date']))); ?></dd>
+      <?php } ?>
+      <?php if (!empty($q['needed_by']) && $q['needed_by'] !== '0000-00-00') { ?>
+      <dt>Needed by</dt><dd><?php echo $e(date('F j, Y', strtotime((string)$q['needed_by']))); ?></dd>
+      <?php } ?>
+    </dl>
+  </div>
 
-  <?php if (in_array($q['status'], ['new', 'draft'], true)) { ?>
-    <div class="zenx-quote-box"><p>We are pricing your request and will email you when the quote is ready.</p></div>
+  <?php if ($zqUnpriced) { ?>
+    <div class="zenx-quote-box"><p><strong>We are pricing your request</strong> and will email you when the quote is ready. Quantities below are your estimate — we will confirm pricing and quantities.</p></div>
   <?php } ?>
 
-  <div class="zenx-quote-table-wrap"><table class="table zenx-quote-items">
-    <thead><tr><th class="zenx-quote-col-item">Item</th><th>Qty</th><th>Unit price</th><th>Amount</th></tr></thead>
+  <?php if ($zqPairs !== [] || trim((string)$q['customer_notes']) !== '' || $zqPhoto !== '') { ?>
+    <div class="zenx-quote-box"><h2>What you told us</h2>
+    <?php if ($zqPairs !== []) { ?>
+    <dl class="zenx-quote-answers">
+    <?php foreach ($zqPairs as $zqPair) { ?>
+      <dt><?php echo $e($zqPair['label']); ?></dt><dd><?php echo nl2br($e($zqPair['value'])); ?></dd>
+    <?php } ?>
+    </dl>
+    <?php } ?>
+    <?php if (trim((string)$q['customer_notes']) !== '') { ?>
+      <p><strong>Your notes:</strong><br><?php echo nl2br($e($q['customer_notes'])); ?></p>
+    <?php } ?>
+    <?php if ($zqPhoto !== '') { ?>
+      <p><strong>Your photo:</strong><br>
+      <a href="<?php echo $e($zqPhoto); ?>" target="_blank" rel="noopener"><img class="zenx-quote-photo" src="<?php echo $e($zqPhoto); ?>" alt="Your room photo"></a></p>
+    <?php } ?>
+    </div>
+  <?php } ?>
+
+  <h2>Items</h2>
+  <div class="zenx-quote-table-wrap"><table class="table zenx-quote-items zenx-quote-view-items">
+    <thead><tr><th class="zenx-quote-col-item">Item</th><th>Qty</th><?php if (!$zqUnpriced) { ?><th>Unit price</th><th>Amount</th><?php } ?></tr></thead>
     <tbody>
     <?php foreach ($zenxQuoteItems as $it) { ?>
-      <tr><td><?php echo $e($it['products_name']); ?><?php if ($it['products_model'] !== '') { ?> (<?php echo $e($it['products_model']); ?>)<?php } ?>
+      <tr><td class="zenx-quote-cell-item"><?php echo $e($it['products_name']); ?><?php if ($it['products_model'] !== '') { ?> (<?php echo $e($it['products_model']); ?>)<?php } ?>
       <?php $ctx = ZenxQuoteManager::areaContext($it); if ($ctx !== '') { ?><br><small><?php echo $e($ctx); ?></small><?php } ?>
       <?php if (trim((string)$it['note']) !== '') { ?><br><small><?php echo $e($it['note']); ?></small><?php } ?></td>
-      <td><?php echo $e(ZenxQuoteManager::qty($it['qty'])); ?><?php echo ($it['unit_basis'] ?? 'each') === 'carton' ? ' cartons' : ((($it['unit_basis'] ?? 'each') === 'sqft') ? ' sq ft' : ''); ?></td>
-      <td><?php echo $e(ZenxQuoteManager::money((float)$it['unit_price'])); ?><?php echo ($it['unit_basis'] ?? 'each') === 'carton' ? '/carton' : ((($it['unit_basis'] ?? 'each') === 'sqft') ? '/sq ft' : ''); ?></td>
-      <td><?php echo $e(ZenxQuoteManager::money((float)$it['qty'] * (float)$it['unit_price'])); ?></td></tr>
+      <td data-label="Qty"><?php echo $e(ZenxQuoteManager::qty($it['qty'])); ?><?php echo ($it['unit_basis'] ?? 'each') === 'carton' ? ' cartons' : ((($it['unit_basis'] ?? 'each') === 'sqft') ? ' sq ft' : ''); ?></td>
+      <?php if (!$zqUnpriced) { ?><td data-label="Unit price"><?php echo $e(ZenxQuoteManager::money((float)$it['unit_price'])); ?><?php echo ($it['unit_basis'] ?? 'each') === 'carton' ? '/carton' : ((($it['unit_basis'] ?? 'each') === 'sqft') ? '/sq ft' : ''); ?></td>
+      <td class="zenx-quote-cell-amount" data-label="Amount"><?php echo $e(ZenxQuoteManager::money((float)$it['qty'] * (float)$it['unit_price'])); ?></td><?php } ?></tr>
     <?php } ?>
     </tbody></table></div>
-  <p>Subtotal: <?php echo $e(ZenxQuoteManager::money($t['subtotal'])); ?>
-  <?php if ($t['discount'] > 0) { ?><br>Discount: &minus;<?php echo $e(ZenxQuoteManager::money($t['discount'])); ?><?php } ?>
-  <br>Shipping: <?php echo $e(ZenxQuoteManager::money($t['shipping'])); ?>
-  <br>Tax: <?php echo $e(ZenxQuoteManager::money($t['tax'])); ?>
-  <br><strong>Total: <?php echo $e(ZenxQuoteManager::money($t['total'])); ?></strong>
-  <?php if ($t['deposit_percent'] > 0 && $t['deposit_percent'] < 100) { ?>
-    <br><strong>Due now (<?php echo $e(ZenxQuoteManager::qty($t['deposit_percent'])); ?>% deposit): <?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></strong>
-    <br>Balance after deposit: <?php echo $e(ZenxQuoteManager::money($t['balance'])); ?>
-  <?php } ?></p>
+  <?php if (!$zqUnpriced) { ?>
+  <div class="zenx-quote-totals">
+    <div><span>Subtotal</span><strong><?php echo $e(ZenxQuoteManager::money($t['subtotal'])); ?></strong></div>
+    <?php if ($t['discount'] > 0) { ?><div><span>Discount</span><strong>&minus;<?php echo $e(ZenxQuoteManager::money($t['discount'])); ?></strong></div><?php } ?>
+    <div><span><?php echo $e(ZenxQuoteManager::shippingLabel($q)); ?><?php if (in_array($zqFulfillmentType, ['ship_parcel', 'ship_freight'], true) && trim((string)($q['shipping_carrier'] ?? '')) !== '') { ?> (<?php echo $e($q['shipping_carrier']); ?>)<?php } ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['shipping'])); ?></strong></div>
+    <div><span><?php echo $e(ZenxQuoteManager::taxLabel($t)); ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['tax'])); ?><?php echo !empty($t['tax_exempt']) ? ' (exempt)' : ''; ?></strong></div>
+    <div class="zenx-quote-total-row"><span>Total</span><strong><?php echo $e(ZenxQuoteManager::money($t['total'])); ?></strong></div>
+    <?php if ($t['fee_percent'] > 0) { [$zqFeeLabels, $zqFreeLabels] = ZenxQuoteManager::paymentFeeMethodLabels(); ?>
+    <div><span>Total paying by <?php echo $e(implode(', ', $zqFreeLabels)); ?> (no service fee)</span><strong><?php echo $e(ZenxQuoteManager::money($t['total'])); ?></strong></div>
+    <div><span>Total paying by <?php echo $e(implode(' or ', $zqFeeLabels)); ?> (includes <?php echo $e(ZenxQuoteManager::qty($t['fee_percent'])); ?>% service fee <?php echo $e(ZenxQuoteManager::money($t['fee_full'])); ?>)</span><strong><?php echo $e(ZenxQuoteManager::money($t['total_with_fee'])); ?></strong></div>
+    <?php } ?>
+    <div><span><?php echo $e($t['terms_label']); ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></strong></div>
+    <?php if ($t['fee_percent'] > 0) { ?>
+    <div><span><?php echo $e($t['terms_label']); ?> paying by <?php echo $e(implode(' or ', $zqFeeLabels)); ?> (includes <?php echo $e(ZenxQuoteManager::qty($t['fee_percent'])); ?>% service fee <?php echo $e(ZenxQuoteManager::money($t['fee_due'])); ?>)</span><strong><?php echo $e(ZenxQuoteManager::money($t['due_now_with_fee'])); ?></strong></div>
+    <?php } ?>
+    <?php if ($t['balance'] > 0) { ?>
+    <div><span><?php echo $e($t['balance_label']); ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['balance'])); ?></strong></div>
+    <?php } ?>
+  </div>
+  <?php } ?>
 
   <?php if (trim((string)$q['customer_message']) !== '') { ?>
-    <div class="zenx-quote-box"><?php echo nl2br($e($q['customer_message'])); ?></div>
+    <div class="zenx-quote-box"><h2>A note from us</h2><?php echo nl2br($e($q['customer_message'])); ?></div>
   <?php } ?>
   <?php $terms = trim(ZenxQuoteManager::cfg('TERMS', '')); if ($terms !== '') { ?>
     <p><small><?php echo nl2br($e($terms)); ?></small></p>
@@ -82,10 +161,37 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
     <div class="zenx-quote-box zenx-quote-noprint">
       <h2>Accept this quote</h2>
       <p>Accepting loads these items at the quoted prices and takes you to checkout to pay
-      <strong><?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></strong><?php echo $t['balance'] > 0 ? ' now, with ' . $e(ZenxQuoteManager::money($t['balance'])) . ' due later' : ''; ?>.</p>
+      <strong id="zqDueNowText"><?php echo $e(ZenxQuoteManager::money($t['due_now_payable'])); ?></strong><?php echo $t['balance'] > 0 ? ' now (' . $e(lcfirst($t['terms_label'])) . '), with ' . $e(ZenxQuoteManager::money($t['balance'])) . ' ' . $e(lcfirst($t['balance_label'])) : ' (paid in full)'; ?>.</p>
       <?php echo zen_draw_form('zenx_quote_accept', ZenxQuoteManager::viewUrl($q)); ?>
         <?php echo zen_draw_hidden_field('action', 'accept'); ?>
-        <button type="submit" class="zenx-quote-btn zenx-quote-btn-primary zenx-quote-btn-large">Accept &amp; Pay <?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></button>
+        <?php if ($t['fee_percent'] > 0) { ?>
+        <fieldset class="zenx-quote-payment">
+          <legend><strong>How will you be paying?</strong></legend>
+          <?php foreach (ZenxQuoteManager::paymentMethods() as $zqPayKey => $zqPayLabel) {
+              $zqFee = ZenxQuoteManager::paymentFeeApplies($zqPayKey);
+              $zqDue = $zqFee ? $t['due_now_with_fee'] : $t['due_now']; ?>
+          <label class="zenx-quote-payment-choice">
+            <input type="radio" name="payment_method" value="<?php echo $e($zqPayKey); ?>"
+              data-due="<?php echo $e(ZenxQuoteManager::money($zqDue)); ?>"<?php echo $t['payment_method'] === $zqPayKey ? ' checked' : ''; ?> required>
+            <span><?php echo $e($zqPayLabel); ?><?php echo $zqFee
+                ? ' — adds ' . $e(ZenxQuoteManager::qty($t['fee_percent'])) . '% service fee (' . $e(ZenxQuoteManager::money($t['fee_due'])) . '), due now ' . $e(ZenxQuoteManager::money($zqDue))
+                : ' — no service fee, due now ' . $e(ZenxQuoteManager::money($zqDue)); ?></span>
+          </label>
+          <?php } ?>
+          <p><small>No surprises at checkout: the service fee above is the only extra charge for paying by
+          <?php echo $e(implode(' or ', $zqFeeLabels)); ?>, and it is shown before you accept.
+          <?php if ($t['balance'] > 0) { ?>The same <?php echo $e(ZenxQuoteManager::qty($t['fee_percent'])); ?>% applies to the balance if you pay it by <?php echo $e(implode(' or ', $zqFeeLabels)); ?>.<?php } ?></small></p>
+        </fieldset>
+        <script>
+        (function(){var radios=document.querySelectorAll('input[name="payment_method"]');
+        var btn=document.getElementById('zqAcceptBtn');var due=document.getElementById('zqDueNowText');
+        function upd(){for(var i=0;i<radios.length;i++){if(radios[i].checked){
+          if(btn)btn.textContent='Accept & Pay '+radios[i].getAttribute('data-due');
+          if(due)due.textContent=radios[i].getAttribute('data-due');}}}
+        for(var i=0;i<radios.length;i++){radios[i].addEventListener('change',upd);}upd();})();
+        </script>
+        <?php } ?>
+        <button type="submit" id="zqAcceptBtn" class="zenx-quote-btn zenx-quote-btn-primary zenx-quote-btn-large">Accept &amp; Pay <?php echo $e(ZenxQuoteManager::money($t['due_now_payable'])); ?></button>
       </form>
       <h3>Ask a question</h3>
       <?php echo zen_draw_form('zenx_quote_question', ZenxQuoteManager::viewUrl($q)); ?>
@@ -117,8 +223,8 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
       <?php foreach ($zenxQuoteMine as $mq) { ?>
         <tr><td><?php echo $e($mq['quote_number']); ?></td>
         <td><?php echo $e(date('M j, Y', strtotime((string)$mq['date_added']))); ?></td>
-        <td><?php echo $e(ZenxQuoteManager::statusLabel((string)$mq['status'])); ?></td>
-        <td><?php echo $e(ZenxQuoteManager::money((float)$mq['total'])); ?></td>
+        <td><span class="zenx-quote-pill zenx-quote-pill-<?php echo $e($mq['status']); ?>"><?php echo $e(ZenxQuoteManager::statusLabel((string)$mq['status'])); ?></span></td>
+        <td><?php echo in_array($mq['status'], ['new', 'draft'], true) ? 'Being priced' : $e(ZenxQuoteManager::money((float)$mq['total'])); ?></td>
         <td><a href="<?php echo $e(ZenxQuoteManager::viewUrl($mq)); ?>">View</a></td></tr>
       <?php } ?>
       </tbody></table></div>
@@ -126,6 +232,7 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
 
   <?php echo zen_draw_form('zenx_quote_request', zen_href_link('zenx_quote')); ?>
     <?php echo zen_draw_hidden_field('action', 'request'); ?>
+    <?php echo zen_draw_hidden_field('quote_source', ($zenxQuoteSource ?? 'form') === 'cart' ? 'cart' : 'form'); ?>
     <div class="zenx-quote-box">
       <p><label>Your name *<br><input type="text" name="customer_name" size="40" required
         value="<?php echo $e($zenxQuoteContact['name'] ?? ''); ?>"></label></p>
