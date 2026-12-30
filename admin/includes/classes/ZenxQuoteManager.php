@@ -4,6 +4,9 @@
  * Self-contained encapsulated plugin code. No core edits.
  * Copyright (C) 2026 zenX. GPL v2 or later; see LICENSE.
  */
+if (!defined('IS_ADMIN_FLAG')) {
+    die('Illegal Access');
+}
 class ZenxQuoteManager
 {
     private static function q(string $sql)
@@ -17,6 +20,70 @@ class ZenxQuoteManager
         return defined($name) ? (string)constant($name) : $default;
     }
     public static function enabled(): bool { return self::cfg('ENABLED', 'true') === 'true'; }
+    /** Require first + last name on customer quote requests. */
+    public static function requireFullName(): bool { return self::cfg('REQUIRE_FULL_NAME', 'false') === 'true'; }
+    /** Require a full delivery/job address on customer quote requests. */
+    public static function requireDeliveryAddress(): bool { return self::cfg('REQUIRE_DELIVERY_ADDRESS', 'false') === 'true'; }
+    /** First and last name (initials alone do not count as full). */
+    public static function isFullName(string $name): bool
+    {
+        $parts = preg_split('/\s+/u', trim($name)) ?: [];
+        $parts = array_values(array_filter($parts, static fn($part) => $part !== ''));
+        if (count($parts) < 2) return false;
+        foreach ([$parts[0], $parts[count($parts) - 1]] as $part) {
+            $letters = preg_replace('/[^\p{L}]/u', '', $part) ?? '';
+            if ((preg_match_all('/\p{L}/u', $letters) ?: 0) < 2) return false;
+        }
+        return true;
+    }
+    /** Normalize street/city/state/ZIP from any of our answer keys. */
+    public static function deliveryAddressFromAnswers(array $a): array
+    {
+        $pick = static function (array $keys) use ($a): string {
+            foreach ($keys as $key) {
+                $value = $a[$key] ?? '';
+                if (is_string($value) && trim($value) !== '') return trim($value);
+            }
+            return '';
+        };
+        return [
+            'street' => substr($pick(['delivery_street', 'street', 'delivery_address', 'address']), 0, 128),
+            'city' => substr($pick(['town', 'city', 'delivery_city']), 0, 80),
+            'state' => substr($pick(['state', 'delivery_state']), 0, 32),
+            'zip' => substr($pick(['zip', 'postcode', 'delivery_zip']), 0, 12),
+        ];
+    }
+    /** '' when the delivery address is complete, else the customer message. */
+    public static function deliveryAddressError(array $a): string
+    {
+        $address = self::deliveryAddressFromAnswers($a);
+        if (strlen($address['street']) < 5) {
+            return 'Please enter the full delivery street address.';
+        }
+        if (strlen($address['city']) < 2) {
+            return 'Please enter the delivery town / city.';
+        }
+        if (!preg_match("/^[A-Za-z][A-Za-z .'-]{1,31}$/", $address['state'])) {
+            return 'Please enter the delivery state.';
+        }
+        if ($address['zip'] === '') {
+            return 'Please enter the delivery ZIP code so we can quote the delivery or freight.';
+        }
+        if (!preg_match('/^[0-9A-Za-z][0-9A-Za-z \-]{2,11}$/', $address['zip'])) {
+            return 'Please check the delivery ZIP / postal code.';
+        }
+        return '';
+    }
+    /** One-line delivery address for summaries ('' when none given). */
+    public static function formatDeliveryAddress(array $a): string
+    {
+        $address = self::deliveryAddressFromAnswers($a);
+        $cityStateZip = trim($address['city']
+            . ($address['state'] !== '' ? ($address['city'] !== '' ? ', ' : '') . $address['state'] : '')
+            . ($address['zip'] !== '' ? ' ' . $address['zip'] : ''));
+        return trim($address['street']
+            . ($cityStateZip !== '' ? ($address['street'] !== '' ? ', ' : '') . $cityStateZip : ''));
+    }
     public static function e($v): string { return htmlspecialchars(html_entity_decode((string)$v, ENT_QUOTES, 'UTF-8'), ENT_QUOTES, 'UTF-8'); }
     public static function money(float $v): string
     {
@@ -27,6 +94,10 @@ class ZenxQuoteManager
         return '$' . number_format($v, 2);
     }
     public static function qty($v): string { return rtrim(rtrim(number_format((float)$v, 2), '0'), '.'); }
+    /** qty() for <input type=number> values: no thousands
+     *  separator — "3,964" is invalid there and the browser
+     *  shows the box blank (Dec 23, 2026 Sergi quote). */
+    public static function qtyInput($v): string { return rtrim(rtrim(number_format((float)$v, 2, '.', ''), '0'), '.'); }
     public static function statuses(): array
     {
         return [
@@ -54,7 +125,7 @@ class ZenxQuoteManager
         $lang = defined('DEFAULT_LANGUAGE') ? 1 : 1;
         if (isset($_SESSION['languages_id'])) $lang = (int)$_SESSION['languages_id'];
         $r = self::q("SELECT p.products_id, p.products_model, p.products_price, p.products_status,"
-            . " p.master_categories_id, p.product_is_call, p.products_quantity_order_min,"
+            . " p.master_categories_id, p.product_is_call, p.products_weight, p.products_quantity_order_min,"
             . " p.products_quantity_order_units, pd.products_name, pd.products_description"
             . " FROM " . TABLE_PRODUCTS . " p LEFT JOIN " . TABLE_PRODUCTS_DESCRIPTION . " pd"
             . " ON pd.products_id = p.products_id AND pd.language_id = " . $lang
@@ -73,25 +144,34 @@ class ZenxQuoteManager
 
     /**
      * Contact details for pre-filling a quote request from a logged-in
-     * customer's account. Company comes from the default address book
-     * entry, falling back to any address entry that has a company.
-     * Returns name/email/phone/company; blanks when unknown.
+     * customer's account. Company and the delivery address come from
+     * the default address book entry (company falls back to any
+     * address entry that has one). Returns
+     * name/email/phone/company/street/city/state/zip; blanks when
+     * unknown. Logging in only pre-fills — guests type the same fields.
      */
     public static function customerPrefill(int $customerId): array
     {
-        $out = ['name' => '', 'email' => '', 'phone' => '', 'company' => ''];
+        $out = ['name' => '', 'email' => '', 'phone' => '', 'company' => '',
+            'street' => '', 'city' => '', 'state' => '', 'zip' => ''];
         if ($customerId <= 0) return $out;
         $customers = defined('TABLE_CUSTOMERS') ? TABLE_CUSTOMERS : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'customers');
         $addressBook = defined('TABLE_ADDRESS_BOOK') ? TABLE_ADDRESS_BOOK : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'address_book');
+        $zones = defined('TABLE_ZONES') ? TABLE_ZONES : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'zones');
         $r = self::q("SELECT c.customers_firstname, c.customers_lastname,"
             . " c.customers_email_address, c.customers_telephone,"
             . " COALESCE(NULLIF(TRIM(ab.entry_company), ''),"
             . " (SELECT NULLIF(TRIM(ab2.entry_company), '') FROM " . $addressBook . " ab2"
             . " WHERE ab2.customers_id = c.customers_id AND TRIM(ab2.entry_company) <> ''"
-            . " ORDER BY ab2.address_book_id LIMIT 1), '') AS entry_company"
+            . " ORDER BY ab2.address_book_id LIMIT 1), '') AS entry_company,"
+            . " COALESCE(ab.entry_street_address, '') AS entry_street_address,"
+            . " COALESCE(ab.entry_city, '') AS entry_city,"
+            . " COALESCE(NULLIF(TRIM(ab.entry_state), ''), z.zone_code, '') AS entry_state,"
+            . " COALESCE(ab.entry_postcode, '') AS entry_postcode"
             . " FROM " . $customers . " c"
             . " LEFT JOIN " . $addressBook . " ab"
             . " ON ab.address_book_id = c.customers_default_address_id AND ab.customers_id = c.customers_id"
+            . " LEFT JOIN " . $zones . " z ON z.zone_id = ab.entry_zone_id"
             . " WHERE c.customers_id = " . $customerId . " LIMIT 1");
         if ($r->EOF) return $out;
         $f = $r->fields;
@@ -99,6 +179,10 @@ class ZenxQuoteManager
         $out['email'] = trim((string)($f['customers_email_address'] ?? ''));
         $out['phone'] = trim((string)($f['customers_telephone'] ?? ''));
         $out['company'] = trim((string)($f['entry_company'] ?? ''));
+        $out['street'] = trim((string)($f['entry_street_address'] ?? ''));
+        $out['city'] = trim((string)($f['entry_city'] ?? ''));
+        $out['state'] = trim((string)($f['entry_state'] ?? ''));
+        $out['zip'] = trim((string)($f['entry_postcode'] ?? ''));
         return $out;
     }
 
@@ -172,7 +256,7 @@ class ZenxQuoteManager
             : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'manufacturers');
         $r = self::q("SELECT p.products_id, p.products_model, p.products_price, p.products_status,"
             . " p.products_image, p.products_quantity, p.master_categories_id, p.product_is_call,"
-            . " p.products_quantity_order_min, p.products_quantity_order_units,"
+            . " p.products_quantity_order_min, p.products_quantity_order_units, p.products_weight,"
             . " pd.products_name, pd.products_description,"
             . " COALESCE(m.manufacturers_name, '') AS manufacturers_name"
             . " FROM " . TABLE_PRODUCTS . " p"
@@ -244,6 +328,8 @@ class ZenxQuoteManager
                 'is_area' => (bool)$info['is_area'],
                 'area_mode' => (int)$info['mode'],
                 'stock_qty' => $stock,
+                'weight_parts' => self::lineWeightParts(
+                    ['unit_basis' => $unitBasis], $p),
                 'stock_label' => $stock > 0
                     ? 'In stock (' . self::qty($stock) . ')'
                     : 'Out of stock (0)',
@@ -366,7 +452,7 @@ class ZenxQuoteManager
     {
         // Trade-specific questions are opt-in: a fresh install asks
         // only generic questions until the shop enables its own.
-        $optIn = ['size', 'current_floor', 'install', 'stairs', 'transitions'];
+        $optIn = ['size', 'current_floor', 'install', 'stairs', 'transitions', 'addons'];
         $default = in_array($key, $optIn, true) ? 'false' : 'true';
         return self::cfg('QUESTIONNAIRE_ASK_' . strtoupper($key), $default) === 'true';
     }
@@ -395,12 +481,21 @@ class ZenxQuoteManager
         return $label !== '' ? $label : 'How do you want to get it?';
     }
     /**
-     * Popup fulfillment choices, value => label. Labels are
-     * configurable; blank config falls back to these generic
-     * defaults. Shown for installation and materials-only alike —
-     * the customer always picks, nothing is preselected.
+     * Is the popup "Delivery to job site" choice offered? (v1.2.26)
+     * Default yes, as before. Shops that always ship freight turn
+     * it off in Settings > Fulfillment labels: the choice leaves
+     * the popup (saved forms included, without editing the form),
+     * and a delivery answer posted anyway (old cached popup) is
+     * stored as Ship it (freight) instead of local delivery.
+     * Admin fulfillment types (Local delivery / Installation job
+     * site) are staff-side and unaffected.
      */
-    public static function questionnaireFulfillmentOptions(): array
+    public static function fulfillmentDeliveryOffered(): bool
+    {
+        return self::cfg('QUESTIONNAIRE_FULFILLMENT_DELIVERY_OFFERED', 'true') !== 'false';
+    }
+    /** One popup fulfillment label, offered or not (for old quotes). */
+    public static function fulfillmentOptionLabel(string $value): string
     {
         $defaults = [
             'pickup' => 'Pickup at store',
@@ -408,14 +503,150 @@ class ZenxQuoteManager
             'ship' => 'Ship it (freight)',
             'not_sure' => 'Not sure yet',
         ];
+        if (!isset($defaults[$value])) return $value;
+        $label = trim(self::cfg('QUESTIONNAIRE_FULFILLMENT_'
+            . strtoupper($value) . '_LABEL', ''));
+        return $label !== '' ? $label : $defaults[$value];
+    }
+    /**
+     * Popup fulfillment choices, value => label. Labels are
+     * configurable; blank config falls back to these generic
+     * defaults. Shown for installation and materials-only alike —
+     * the customer always picks, nothing is preselected.
+     */
+    public static function questionnaireFulfillmentOptions(): array
+    {
         $options = [];
-        foreach ($defaults as $value => $default) {
-            $label = trim(self::cfg('QUESTIONNAIRE_FULFILLMENT_'
-                . strtoupper($value) . '_LABEL', ''));
-            $options[$value] = $label !== '' ? $label : $default;
+        foreach (['pickup', 'delivery', 'ship', 'not_sure'] as $value) {
+            if ($value === 'delivery' && !self::fulfillmentDeliveryOffered()) continue;
+            $options[$value] = self::fulfillmentOptionLabel($value);
         }
         return $options;
     }
+    /**
+     * Installation service area entries (v1.2.24): comma list of
+     * ZIP codes, ZIP prefixes ending in * (e.g. 346*), and/or town
+     * names. Blank (the fresh-install default) = no restriction:
+     * installation is offered everywhere, exactly as before.
+     */
+    public static function installServiceArea(): array
+    {
+        $entries = [];
+        foreach (preg_split('/[,;\r\n]+/', self::cfg('INSTALL_SERVICE_AREA', '')) as $entry) {
+            $entry = trim((string)$entry);
+            if ($entry !== '') $entries[] = $entry;
+        }
+        return $entries;
+    }
+    /** Note shown when the job is outside the installation area. */
+    public static function installOutsideNote(): string
+    {
+        return 'Installation is only available in our local service area, '
+            . 'so this quote will be for materials only. '
+            . 'Call us if you think we can reach your job.';
+    }
+    /**
+     * Is a job town/ZIP inside the installation service area?
+     * 'unrestricted' (no area set), 'inside', 'outside', or
+     * 'unknown' (not enough location given to tell — the choice
+     * is left alone and staff confirm). A ZIP decides on its own
+     * when given (town names repeat across states); with no ZIP,
+     * the town is matched against the town entries.
+     */
+    public static function installAreaStatus(string $town, string $zip): string
+    {
+        $entries = self::installServiceArea();
+        if ($entries === []) return 'unrestricted';
+        $zip5 = preg_match('/^(\d{5})/', trim($zip), $m) ? $m[1] : '';
+        if ($zip5 !== '') {
+            foreach ($entries as $entry) {
+                if (preg_match('/^(\d{3,5})(\*?)$/', $entry, $em)
+                    && ($em[2] === '*' ? strpos($zip5, $em[1]) === 0 : $zip5 === $em[1])) {
+                    return 'inside';
+                }
+            }
+            return 'outside';
+        }
+        $townNorm = strtolower(trim((string)preg_replace('/[^a-z0-9 ]+/i', ' ', $town)));
+        $townNorm = trim((string)preg_replace('/\s+/', ' ', $townNorm));
+        if ($townNorm === '') return 'unknown';
+        $hasTownEntries = false;
+        foreach ($entries as $entry) {
+            if (preg_match('/^\d{3,5}\*?$/', $entry)) continue;
+            $hasTownEntries = true;
+            $entryNorm = strtolower(trim((string)preg_replace('/[^a-z0-9 ]+/i', ' ', $entry)));
+            $entryNorm = trim((string)preg_replace('/\s+/', ' ', $entryNorm));
+            if ($entryNorm !== '' && $entryNorm === $townNorm) return 'inside';
+        }
+        return $hasTownEntries ? 'outside' : 'unknown';
+    }
+
+    /**
+     * Product add-on questions (v1.2.25), one rule per line in the
+     * Product Add-on Questions setting:
+     *   category IDs | question label | summary label | excluded names
+     * Example: 17 | Do you need thinset quoted? | Thinset
+     * Category IDs are trees matched on the product master-category
+     * path; excluded names are comma-separated substrings that prune
+     * a branch (e.g. Glue Down). Blank (the fresh-install default)
+     * asks nothing, so no trade is assumed.
+     */
+    public static function addonQuestionRules(): array
+    {
+        $rules = [];
+        $usedKeys = [];
+        foreach (preg_split('/\r\n|\r|\n/', self::cfg('ADDON_QUESTIONS', '')) as $line) {
+            $line = trim((string)$line);
+            if ($line === '' || $line[0] === '#') continue;
+            $parts = array_map('trim', explode('|', $line));
+            $categories = array_values(array_filter(array_map('intval',
+                array_map('trim', explode(',', $parts[0] ?? '')))));
+            $label = substr(trim((string)($parts[1] ?? '')), 0, 200);
+            if ($categories === [] || $label === '') continue;
+            $summary = substr(trim((string)($parts[2] ?? '')), 0, 200);
+            if ($summary === '') $summary = rtrim($label, "? \t");
+            $key = self::formSlug($summary, 'addon');
+            $baseKey = $key; $suffix = 2;
+            while (isset($usedKeys[$key])) $key = $baseKey . '_' . $suffix++;
+            $usedKeys[$key] = true;
+            $excluded = array_values(array_filter(array_map('trim',
+                explode(',', (string)($parts[3] ?? '')))));
+            $rules[] = ['key' => $key, 'label' => $label,
+                'summary_label' => $summary, 'categories' => $categories,
+                'exclude_names' => $excluded];
+            if (count($rules) >= 30) break;
+        }
+        return $rules;
+    }
+
+    /** Add-on questions that apply to this product, in setting order. */
+    public static function addonQuestionsForProduct(array $product): array
+    {
+        $rules = self::addonQuestionRules();
+        if ($rules === []) return [];
+        $ancestors = self::categoryAncestors((int)($product['master_categories_id'] ?? 0));
+        if ($ancestors === []) return [];
+        $names = null;
+        $out = [];
+        foreach ($rules as $rule) {
+            if (array_intersect($rule['categories'], $ancestors) === []) continue;
+            if ($rule['exclude_names'] !== []) {
+                if ($names === null) $names = self::categoryNames($ancestors);
+                $pruned = false;
+                foreach ($names as $name) {
+                    foreach ($rule['exclude_names'] as $pattern) {
+                        if ($pattern !== '' && stripos($name, $pattern) !== false) {
+                            $pruned = true; break 2;
+                        }
+                    }
+                }
+                if ($pruned) continue;
+            }
+            $out[] = $rule;
+        }
+        return $out;
+    }
+
     // -----------------------------------------------------------------
     // Form builder (v1.2.0): the popup questionnaire is a stored form
     // definition the shop builds itself (Customers > zenX Quotes >
@@ -447,16 +678,17 @@ class ZenxQuoteManager
             'room_size' => 'Built-in: room size + boxes estimate',
             'stairs' => 'Built-in: stairs + step count',
             'transitions' => 'Built-in: transitions / moldings with quantities',
+            'product_addons' => 'Built-in: product add-ons by category (thinset / grout / pad / glue...)',
             'fulfillment' => 'Built-in: how do you want to get it?',
-            'location' => 'Built-in: town / ZIP',
-            'contact' => 'Built-in: name / phone / email (always shown)',
+            'location' => 'Built-in: delivery address (street / town / state / ZIP)',
+            'contact' => 'Built-in: full name / phone / email (always shown)',
         ];
     }
 
     /** Types that may appear at most once in a form. */
     private static function formSingletonTypes(): array
     {
-        return ['photo', 'room_size', 'stairs', 'transitions', 'fulfillment', 'location', 'contact'];
+        return ['photo', 'room_size', 'stairs', 'transitions', 'product_addons', 'fulfillment', 'location', 'contact'];
     }
 
     private static function formQuestion(array $q): array
@@ -549,10 +781,18 @@ class ZenxQuoteManager
                 ]),
             ]);
         }
+        if (self::questionnaireAsk('addons')) {
+            $questions[] = self::formQuestion([
+                'id' => 'product_addons', 'key' => 'product_addons', 'type' => 'product_addons',
+                'label' => self::questionnaireLabel('addons', 'Do you need any of these quoted too?'),
+                'summary_label' => 'Add-ons to quote', 'required' => true,
+            ]);
+        }
         if (self::questionnaireAsk('location')) {
             $questions[] = self::formQuestion([
                 'id' => 'location', 'key' => 'location', 'type' => 'location',
-                'label' => self::questionnaireLabel('location', 'Town / city'),
+                'label' => self::questionnaireLabel('location', 'Delivery address'),
+                'required' => self::requireDeliveryAddress(),
             ]);
         }
         $questions[] = self::formQuestion([
@@ -595,7 +835,7 @@ class ZenxQuoteManager
             ]),
             self::formQuestion([
                 'id' => 'location', 'key' => 'location', 'type' => 'location',
-                'label' => 'Town / ZIP',
+                'label' => 'Delivery address',
             ]),
             self::formQuestion([
                 'id' => 'contact', 'key' => 'contact', 'type' => 'contact',
@@ -799,11 +1039,71 @@ class ZenxQuoteManager
         return substr($slug, 0, 64);
     }
 
-    /** Enabled questions of a definition, in order. */
+    /**
+     * Enabled questions of a definition, in order. When the
+     * delivery choice is turned off (v1.2.26) it is stripped from
+     * the fulfillment question here — popup and validation alike —
+     * so a saved form needs no edit and turning the setting back
+     * on restores the choice exactly as saved.
+     */
     public static function formEnabledQuestions(array $definition): array
     {
-        return array_values(array_filter($definition['questions'] ?? [],
+        $questions = array_values(array_filter($definition['questions'] ?? [],
             static fn($q) => !empty($q['enabled'])));
+        if (self::requireDeliveryAddress()) {
+            // The built-in location question now collects the full
+            // street/town/state/ZIP, so a separate street-address
+            // text question would ask twice — drop it from the popup
+            // (the saved definition is left untouched).
+            $questions = array_values(array_filter($questions,
+                static fn($q) => !(($q['type'] ?? '') === 'text'
+                    && in_array(($q['key'] ?? ''), ['delivery_address', 'delivery_street'], true))));
+            $hasLocation = false;
+            foreach ($questions as $i => $question) {
+                if (($question['type'] ?? '') === 'location') {
+                    $hasLocation = true;
+                    // Always shown and required: a conditional or
+                    // optional location could hide the address the
+                    // shop requires on every request.
+                    $questions[$i]['required'] = true;
+                    $questions[$i]['show_when'] = null;
+                }
+            }
+            if (!$hasLocation) {
+                $location = self::formQuestion([
+                    'id' => 'location', 'key' => 'location', 'type' => 'location',
+                    'label' => 'Delivery address', 'required' => true,
+                ]);
+                $contactAt = null;
+                foreach ($questions as $i => $question) {
+                    if (($question['type'] ?? '') === 'contact') { $contactAt = $i; break; }
+                }
+                if ($contactAt === null) $questions[] = $location;
+                else array_splice($questions, $contactAt, 0, [$location]);
+            }
+        }
+        if (self::requireFullName()) {
+            $hasContact = false;
+            foreach ($questions as $question) {
+                if (($question['type'] ?? '') === 'contact') $hasContact = true;
+            }
+            if (!$hasContact) {
+                $questions[] = self::formQuestion([
+                    'id' => 'contact', 'key' => 'contact', 'type' => 'contact',
+                    'label' => 'Your contact details', 'required' => true,
+                ]);
+            }
+        }
+        if (!self::fulfillmentDeliveryOffered()) {
+            foreach ($questions as $i => $question) {
+                if (($question['type'] ?? '') === 'fulfillment') {
+                    $questions[$i]['options'] = array_values(array_filter(
+                        (array)($question['options'] ?? []),
+                        static fn($o) => ($o['value'] ?? '') !== 'delivery'));
+                }
+            }
+        }
+        return $questions;
     }
 
     /** First enabled question of a type, or null. */
@@ -1027,13 +1327,56 @@ class ZenxQuoteManager
                 $snapshots[] = $snapshot;
                 continue;
             }
+            if ($type === 'product_addons') {
+                $addonRules = self::addonQuestionsForProduct($product);
+                if ($addonRules === []) continue;
+                $postedAddons = is_array($post['product_addons'] ?? null)
+                    ? $post['product_addons'] : [];
+                $choices = [];
+                $choiceLabels = ['yes' => 'Yes — please quote it',
+                    'no' => 'No', 'not_sure' => 'Not sure'];
+                foreach ($addonRules as $addonRule) {
+                    $value = (string)($postedAddons[$addonRule['key']] ?? '');
+                    if (!in_array($value, ['yes', 'no', 'not_sure'], true)) {
+                        if ($required) {
+                            return $fail('Please tell us whether you need '
+                                . $addonRule['summary_label']
+                                . ' quoted (or choose Not sure).');
+                        }
+                        continue;
+                    }
+                    $choices[$addonRule['key']] = $value;
+                    $snapshot['lines'][] = $addonRule['summary_label']
+                        . ': ' . $choiceLabels[$value];
+                }
+                if ($choices === []) continue;
+                $details = substr(trim((string)($post['product_addons_details'] ?? '')), 0, 500);
+                $answers['product_addons'] = $choices;
+                $answers['product_addons_details'] = $details;
+                $snapshot['value'] = ['choices' => $choices,
+                    'labels' => array_column($addonRules, 'summary_label', 'key'),
+                    'details' => $details];
+                if ($details !== '') {
+                    $snapshot['lines'][] = 'Add-on details: ' . $details;
+                }
+                $snapshot['display'] = implode('; ', $snapshot['lines']);
+                $snapshots[] = $snapshot;
+                continue;
+            }
             if ($type === 'fulfillment') {
                 $fulfillment = (string)($post['fulfillment'] ?? '');
                 $options = [];
                 foreach ($question['options'] as $option) $options[$option['value']] = $option['label'];
+                // Delivery turned off (v1.2.26): a delivery answer
+                // from an old cached popup ships freight instead —
+                // never local delivery, never a lost request.
+                if ($fulfillment === 'delivery' && !self::fulfillmentDeliveryOffered()
+                    && isset($options['ship'])) {
+                    $fulfillment = 'ship';
+                }
                 if (!isset($options[$fulfillment])) {
                     if ($required) {
-                        return $fail('Please tell us how you want to get it — pickup, delivery, ship it, or not sure yet.');
+                        return $fail('Please tell us how you want to get it.');
                     }
                     $fulfillment = '';
                     continue;
@@ -1052,9 +1395,24 @@ class ZenxQuoteManager
                 continue;
             }
             if ($type === 'location') {
-                $town = substr(trim((string)($post['town'] ?? '')), 0, 80);
-                $zip = substr(trim((string)($post['zip'] ?? '')), 0, 12);
-                if ($fulfillment === 'delivery' || $fulfillment === 'ship') {
+                $street = substr(trim((string)($post['delivery_street']
+                    ?? $post['street'] ?? '')), 0, 128);
+                if ($street === '' && is_string($post['delivery_address'] ?? null)) {
+                    // Older cached popup with a separate street question.
+                    $street = substr(trim((string)$post['delivery_address']), 0, 128);
+                }
+                $town = substr(trim((string)($post['town'] ?? $post['delivery_city'] ?? '')), 0, 80);
+                $state = substr(trim((string)($post['state'] ?? $post['delivery_state'] ?? '')), 0, 32);
+                $zip = substr(trim((string)($post['zip'] ?? $post['delivery_zip'] ?? '')), 0, 12);
+                if (self::requireDeliveryAddress()) {
+                    // Full delivery/job address on every request,
+                    // pickup included, so delivery and freight can
+                    // always be quoted without a follow-up email.
+                    $addressError = self::deliveryAddressError([
+                        'street' => $street, 'city' => $town,
+                        'state' => $state, 'zip' => $zip]);
+                    if ($addressError !== '') return $fail($addressError);
+                } elseif ($fulfillment === 'delivery' || $fulfillment === 'ship') {
                     if ($town === '') return $fail('Please enter the delivery town / city.');
                     if ($zip === '') {
                         return $fail('Please enter the delivery ZIP code so we can quote '
@@ -1068,12 +1426,21 @@ class ZenxQuoteManager
                 } elseif ($zip !== '' && !preg_match('/^[0-9A-Za-z][0-9A-Za-z \-]{2,11}$/', $zip)) {
                     return $fail('Please check the ZIP / postal code.');
                 }
-                if ($required && $fulfillment === '' && $town === '' && $zip === '') {
+                if ($state !== '' && !preg_match("/^[A-Za-z][A-Za-z .'-]{1,31}$/", $state)) {
+                    return $fail('Please check the delivery state.');
+                }
+                if ($required && !self::requireDeliveryAddress()
+                    && $fulfillment === '' && $town === '' && $zip === '') {
                     return $fail('Please enter your town / city and ZIP code.');
                 }
+                $answers['delivery_street'] = $street;
+                $answers['delivery_address'] = $street;
                 $answers['town'] = $town;
+                $answers['state'] = $state;
+                $answers['delivery_state'] = $state;
                 $answers['zip'] = $zip;
-                $snapshot['value'] = ['town' => $town, 'zip' => $zip];
+                $snapshot['value'] = ['delivery_street' => $street,
+                    'town' => $town, 'state' => $state, 'zip' => $zip];
                 $fulfillmentQuestion = self::formQuestionOfType($definition, 'fulfillment');
                 if ($fulfillment !== '' && $fulfillmentQuestion !== null
                     && !empty($visible[$fulfillmentQuestion['id']])) {
@@ -1084,7 +1451,11 @@ class ZenxQuoteManager
                     $fulfillmentLabel = $fulfillmentQuestion['summary_label'] !== ''
                         ? $fulfillmentQuestion['summary_label'] : 'How to get it';
                     $line = $fulfillmentLabel . ': ' . ($options[$fulfillment] ?? $fulfillment);
-                    if (($fulfillment === 'delivery' || $fulfillment === 'ship')
+                    $fullAddress = self::formatDeliveryAddress($answers);
+                    if ($fullAddress !== '' && $street !== '') {
+                        $snapshot['lines'][] = $line;
+                        $snapshot['lines'][] = 'Delivery address: ' . $fullAddress;
+                    } elseif (($fulfillment === 'delivery' || $fulfillment === 'ship')
                         && ($town !== '' || $zip !== '')) {
                         $line .= ' — ' . trim($town . ($zip !== '' ? ' ' . $zip : ''));
                         $snapshot['lines'][] = $line;
@@ -1095,6 +1466,9 @@ class ZenxQuoteManager
                                 . trim($town . ($zip !== '' ? ' ' . $zip : ''));
                         }
                     }
+                } elseif ($street !== '') {
+                    $snapshot['lines'][] = 'Delivery address: '
+                        . self::formatDeliveryAddress($answers);
                 } elseif ($town !== '' || $zip !== '') {
                     $snapshot['lines'][] = 'Project location: '
                         . trim($town . ($zip !== '' ? ' ' . $zip : ''));
@@ -1260,6 +1634,42 @@ class ZenxQuoteManager
             }
         }
 
+        // Installation service area (v1.2.24): outside it there is
+        // no installation to quote, whatever was posted — the
+        // answer becomes materials only (so payment terms follow)
+        // with NO installation line on the quote (v1.2.26), and a
+        // delivery choice is stored as freight instead of local
+        // delivery. The popup hides the choice and explains; this
+        // is the server-side backstop.
+        $installArea = self::installAreaStatus($town, $zip);
+        if ($installArea === 'outside') {
+            $answers['install_outside_service_area'] = true;
+            if (array_key_exists('install_choice', $answers)) {
+                $answers['install_choice'] = 'materials_only';
+            }
+            foreach ($snapshots as $snapIndex => $snapshot) {
+                if (($snapshot['key'] ?? '') === 'install_choice') {
+                    $snapshots[$snapIndex]['value'] = 'materials_only';
+                    $snapshots[$snapIndex]['display'] = 'Materials only';
+                    $snapshots[$snapIndex]['lines'] = [];
+                }
+                if ($fulfillment === 'delivery'
+                    && in_array(($snapshot['key'] ?? ''), ['fulfillment', 'location'], true)) {
+                    // Outside the area it ships freight: say so on
+                    // the line instead of promising job-site delivery.
+                    $shipLabel = self::fulfillmentOptionLabel('ship');
+                    $deliveryLabel = self::fulfillmentOptionLabel('delivery');
+                    if (($snapshot['display'] ?? '') !== '') {
+                        $snapshots[$snapIndex]['display'] = str_replace(
+                            $deliveryLabel, $shipLabel, (string)$snapshot['display']);
+                    }
+                    foreach ((array)($snapshot['lines'] ?? []) as $lineIndex => $line) {
+                        $snapshots[$snapIndex]['lines'][$lineIndex] = str_replace(
+                            $deliveryLabel, $shipLabel, (string)$line);
+                    }
+                }
+            }
+        }
         $answers['photo_attached'] = $photoPath !== '';
         $answers['_form'] = ['name' => (string)($definition['name'] ?? ''), 'version' => 1];
         $answers['_answers'] = $snapshots;
@@ -1270,6 +1680,9 @@ class ZenxQuoteManager
         $quoteFulfillment = $fulfillment === 'pickup' ? 'pickup'
             : ($fulfillment === 'delivery' ? 'local_delivery'
             : ($fulfillment === 'ship' ? 'ship_freight' : 'either'));
+        if ($installArea === 'outside' && $fulfillment === 'delivery') {
+            $quoteFulfillment = 'ship_freight';
+        }
         return [$answers, $notes, $photoPath, $photoName, $area, $waste, $boxes, $quoteFulfillment, ''];
     }
 
@@ -1282,6 +1695,14 @@ class ZenxQuoteManager
                 return (string)($post['stairs'] ?? '');
             case 'transitions':
                 return (string)($post['transitions'] ?? '');
+            case 'product_addons':
+                $postedAddons = is_array($post['product_addons'] ?? null)
+                    ? $post['product_addons'] : [];
+                $yesKeys = [];
+                foreach ($postedAddons as $addonKey => $addonValue) {
+                    if ((string)$addonValue === 'yes') $yesKeys[] = (string)$addonKey;
+                }
+                return $yesKeys;
             case 'fulfillment':
                 return (string)($post['fulfillment'] ?? '');
             case 'checkboxes':
@@ -1315,10 +1736,26 @@ class ZenxQuoteManager
     {
         $a = self::questionnaireAnswers($quote);
         if (is_array($a['_answers'] ?? null) && $a['_answers'] !== []) {
+            // Quotes taken before the area/delivery rules (v1.2.26):
+            // outside the installation area there is no installation
+            // line, and a delivery choice reads as freight when
+            // delivery is not offered or the job is outside the
+            // area. Stored answers are not rewritten.
+            $outside = !empty($a['install_outside_service_area'])
+                || self::installAreaStatus((string)($a['town'] ?? ''),
+                    (string)($a['zip'] ?? '')) === 'outside';
+            $freightInstead = $outside || !self::fulfillmentDeliveryOffered();
             $lines = [];
             foreach ($a['_answers'] as $snapshot) {
+                if ($outside && ($snapshot['key'] ?? '') === 'install_choice') continue;
                 foreach ((array)($snapshot['lines'] ?? []) as $line) {
-                    $lines[] = (string)$line;
+                    $line = (string)$line;
+                    if ($freightInstead
+                        && in_array(($snapshot['key'] ?? ''), ['fulfillment', 'location'], true)) {
+                        $line = str_replace(self::fulfillmentOptionLabel('delivery'),
+                            self::fulfillmentOptionLabel('ship'), $line);
+                    }
+                    $lines[] = $line;
                 }
             }
             return $lines;
@@ -1359,7 +1796,11 @@ class ZenxQuoteManager
                 'materials_only' => 'Materials only',
                 'not_sure' => 'Not sure yet']],
         ];
+        $outsideArea = !empty($a['install_outside_service_area'])
+            || self::installAreaStatus((string)($a['town'] ?? ''),
+                (string)($a['zip'] ?? '')) === 'outside';
         foreach ($labels as $key => [$label, $options]) {
+            if ($key === 'install_choice' && $outsideArea) continue;
             $value = (string)($a[$key] ?? '');
             if ($value !== '' && isset($options[$value])) $lines[] = $label . ': ' . $options[$value];
         }
@@ -1416,7 +1857,16 @@ class ZenxQuoteManager
         }
         $town = trim((string)($a['town'] ?? ''));
         $zip = trim((string)($a['zip'] ?? ''));
+        $fullAddress = self::formatDeliveryAddress($a);
+        if ($fullAddress !== ''
+            && trim((string)($a['delivery_street'] ?? $a['delivery_address'] ?? '')) !== '') {
+            $lines[] = 'Delivery address: ' . $fullAddress;
+        }
         $fulfillment = (string)($a['fulfillment'] ?? '');
+        if ($fulfillment === 'delivery'
+            && ($outsideArea || !self::fulfillmentDeliveryOffered())) {
+            $fulfillment = 'ship';
+        }
         $fulfillmentOptions = self::questionnaireFulfillmentOptions();
         if (isset($fulfillmentOptions[$fulfillment])) {
             // Delivery / ship: the town + ZIP are the delivery
@@ -1521,7 +1971,8 @@ class ZenxQuoteManager
             'current_floor', 'install_choice', 'stairs', 'stair_count',
             'transitions', 'transition_types', 'transition_quantities',
             'transition_count', 'transition_other', 'transition_notes',
-            'fulfillment', 'town', 'zip', 'photo_attached',
+            'fulfillment', 'town', 'zip', 'state', 'delivery_state',
+            'delivery_street', 'delivery_address', 'photo_attached',
             'source', '_source', 'form_id', 'form_name', 'preset', '_answers', '_form'];
         $containers = ['answers', 'builder_answers', 'form_answers', 'questions', 'fields'];
         $seen = [];
@@ -1622,7 +2073,11 @@ class ZenxQuoteManager
     public static function normalizeFulfillment($value): string
     {
         $v = strtolower(trim((string)$value));
-        $legacy = ['delivery' => 'local_delivery', 'ship' => 'ship_freight',
+        // A posted legacy "delivery" (full quote form / old popup)
+        // ships freight when the delivery choice is turned off.
+        $legacy = ['delivery' => self::fulfillmentDeliveryOffered()
+                ? 'local_delivery' : 'ship_freight',
+            'ship' => 'ship_freight',
             'freight' => 'ship_freight', 'parcel' => 'ship_parcel',
             'not_sure' => 'either', 'not sure' => 'either', '' => 'either'];
         if (isset($legacy[$v])) return $legacy[$v];
@@ -1673,10 +2128,12 @@ class ZenxQuoteManager
         }
         return trim((string)($quote['fulfillment_note'] ?? ''));
     }
-    /** Town / ZIP from the stored answers ('' when not given). */
+    /** Delivery address from the stored answers ('' when not given). */
     public static function locationText(array $quote): string
     {
         $a = self::questionnaireAnswers($quote);
+        $full = self::formatDeliveryAddress($a);
+        if ($full !== '') return $full;
         $town = trim((string)($a['town'] ?? ''));
         $zip = trim((string)($a['zip'] ?? ''));
         return trim($town . ($zip !== '' ? ' ' . $zip : ''));
@@ -1742,13 +2199,12 @@ class ZenxQuoteManager
                 if (max($w, $h) > 2000) {
                     $scale = 2000 / max($w, $h);
                     $resized = imagescale($image, (int)round($w * $scale), (int)round($h * $scale));
-                    if ($resized !== false) { imagedestroy($image); $image = $resized; }
+                    if ($resized !== false) $image = $resized;
                 }
                 if ($ext === 'jpg') $stored = imagejpeg($image, $dest, 85);
                 elseif ($ext === 'png') $stored = imagepng($image, $dest, 6);
                 elseif ($ext === 'webp' && function_exists('imagewebp')) $stored = imagewebp($image, $dest, 85);
                 elseif ($ext === 'gif') $stored = imagegif($image, $dest);
-                imagedestroy($image);
             }
         }
         if (!$stored) $stored = @move_uploaded_file($file['tmp_name'], $dest);
@@ -1809,11 +2265,14 @@ class ZenxQuoteManager
     {
         $units = (float)($product['products_quantity_order_units'] ?? 0);
         if ($units > 1) return $units;
-        $desc = html_entity_decode(strip_tags((string)($product['products_description'] ?? '')), ENT_QUOTES, 'UTF-8');
+        // Tags become spaces, not nothing: "45 LB per CT</li><li>55"
+        // must not glue into "CT55" and break the word boundary.
+        $desc = html_entity_decode(preg_replace('/<[^>]+>/', ' ',
+            (string)($product['products_description'] ?? '')), ENT_QUOTES, 'UTF-8');
         $desc = str_replace(["\xc2\xa0", ','], [' ', ''], $desc);
         $patterns = [
             '/coverage[^0-9]{0,30}([0-9]+(?:\.[0-9]+)?)\s*(?:sq\.?\s*(?:ft|feet)|sf\b|square\s*feet)/i',
-            '/([0-9]+(?:\.[0-9]+)?)\s*(?:sq\.?\s*(?:ft|feet)|sf\b|square\s*feet)\s*(?:per|\/)\s*(?:box|carton|case|pack)/i',
+            '/([0-9]+(?:\.[0-9]+)?)\s*(?:sq\.?\s*(?:ft|feet)|sf\b|square\s*feet)\s*(?:per|\/)\s*(?:box|carton|case|pack|ct)\b/i',
             '/(?:box|carton|case)\s*(?:coverage|size)?[^0-9]{0,20}([0-9]+(?:\.[0-9]+)?)\s*(?:sq\.?\s*(?:ft|feet)|sf\b)/i',
         ];
         foreach ($patterns as $pattern) {
@@ -1894,6 +2353,776 @@ class ZenxQuoteManager
     }
 
 
+
+    /**
+     * Per-carton weight (lb) stated in a product description, e.g.
+     * "45 LB per CT", "45 lb/carton", "Carton weight: 45 lbs".
+     * 0 = not stated. This is the manufacturer's carton weight, so
+     * it wins over catalog weight x coverage when both exist.
+     */
+    public static function cartonWeightForProduct(array $product): float
+    {
+        // Tags become spaces, not nothing: "45 LB per CT</li><li>55"
+        // must not glue into "CT55" and break the word boundary.
+        $desc = html_entity_decode(preg_replace('/<[^>]+>/', ' ',
+            (string)($product['products_description'] ?? '')), ENT_QUOTES, 'UTF-8');
+        $desc = str_replace(["\xc2\xa0", ','], [' ', ''], $desc);
+        $patterns = [
+            '/([0-9]+(?:\.[0-9]+)?)\s*(?:lbs?|pounds?)\s*(?:per|\/)\s*(?:ct|carton|box|case|pack)\b/i',
+            '/(?:ct|carton|box|case|pack)\s*weight[^0-9]{0,20}([0-9]+(?:\.[0-9]+)?)\s*(?:lbs?|pounds?)\b/i',
+            '/weight[^0-9]{0,20}([0-9]+(?:\.[0-9]+)?)\s*(?:lbs?|pounds?)\s*(?:per|\/)\s*(?:ct|carton|box|case|pack)\b/i',
+        ];
+        foreach ($patterns as $pattern) {
+            if (preg_match($pattern, $desc, $m) && (float)$m[1] > 0) return (float)$m[1];
+        }
+        return 0.0;
+    }
+
+    /**
+     * Weight parts for one quote line, from its catalog product:
+     * [carton_lb, per_sqft_lb, each_lb, coverage_fallback].
+     * Catalog weight is per square foot when the product is sold by
+     * area (order minimum = coverage, the same convention the
+     * shipping rating panel uses); otherwise it is per unit. A
+     * stated per-carton weight in the description wins for carton
+     * lines. Free-text lines return all zeros (weight unknown).
+     */
+    public static function lineWeightParts(array $it, ?array $product): array
+    {
+        $parts = ['carton_lb' => 0.0, 'per_sqft_lb' => 0.0,
+            'each_lb' => 0.0, 'coverage_fallback' => 0.0];
+        if (!$product) return $parts;
+        $weight = max(0.0, (float)($product['products_weight'] ?? 0));
+        $orderMin = max(0.0, (float)($product['products_quantity_order_min'] ?? 0));
+        $basis = (string)($it['unit_basis'] ?? 'each');
+        $parts['carton_lb'] = self::cartonWeightForProduct($product);
+        $parts['coverage_fallback'] = $orderMin > 1 ? $orderMin : 0.0;
+        if ($basis === 'carton') {
+            if ($orderMin > 1) $parts['per_sqft_lb'] = $weight;
+            else $parts['each_lb'] = $weight;
+        } elseif ($basis === 'sqft') {
+            $parts['per_sqft_lb'] = $weight;
+        } else {
+            $parts['each_lb'] = $weight;
+            $parts['carton_lb'] = 0.0;
+        }
+        return $parts;
+    }
+
+    /** Catalog rows (weight/coverage/description) for quote lines, by products_id. */
+    private static function lineProducts(array $items): array
+    {
+        $ids = [];
+        foreach ($items as $it) {
+            $pid = (int)($it['products_id'] ?? 0);
+            if ($pid > 0) $ids[$pid] = true;
+        }
+        if ($ids === [] || !defined('TABLE_PRODUCTS')) return [];
+        $lang = isset($_SESSION['languages_id']) ? (int)$_SESSION['languages_id'] : 1;
+        $descTable = defined('TABLE_PRODUCTS_DESCRIPTION')
+            ? TABLE_PRODUCTS_DESCRIPTION
+            : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'products_description');
+        $out = [];
+        try {
+            $r = self::q("SELECT p.products_id, p.products_weight,"
+                . " p.products_quantity_order_min, p.products_quantity_order_units,"
+                . " pd.products_description FROM " . TABLE_PRODUCTS . " p"
+                . " LEFT JOIN " . $descTable . " pd ON pd.products_id = p.products_id"
+                . " AND pd.language_id = " . $lang
+                . " WHERE p.products_id IN (" . implode(',', array_map('intval', array_keys($ids))) . ")");
+            while (!$r->EOF) {
+                $out[(int)$r->fields['products_id']] = $r->fields;
+                $r->MoveNext();
+            }
+        } catch (Throwable $e) {
+            return [];
+        }
+        return $out;
+    }
+
+    /**
+     * Quantity totals for a quote's lines: total boxes/cartons,
+     * total square feet and total weight (lb), computed from the
+     * lines themselves. Carton lines count their cartons and
+     * cartons x coverage square feet; square-foot lines count
+     * their square feet (and whole cartons when coverage is
+     * known); each lines count neither. Weight prefers a stated
+     * per-carton weight from the product description, else
+     * catalog weight (per square foot for area-sold products,
+     * per unit otherwise). A metric is only "complete" when every
+     * line it should cover could be counted — callers show
+     * incomplete metrics to staff with a note and leave them off
+     * customer copies rather than guessing. A carton line with
+     * an area but no coverage is "cartons to be confirmed": its
+     * placeholder qty is never counted as boxes.
+     */
+    public static function quantityTotals(array $items): array
+    {
+        $products = self::lineProducts($items);
+        $boxes = 0.0; $sqft = 0.0; $weight = 0.0;
+        $boxesKnown = false; $sqftKnown = false; $weightKnown = false;
+        $boxesComplete = true; $sqftComplete = true; $weightComplete = true;
+        $anyLine = false;
+        foreach ($items as $it) {
+            $qty = (float)($it['qty'] ?? 0);
+            if ($qty <= 0 || trim((string)($it['products_name'] ?? '')) === '') continue;
+            $anyLine = true;
+            $basis = (string)($it['unit_basis'] ?? 'each');
+            $coverage = max(0.0, (float)($it['coverage_sqft'] ?? 0));
+            $area = max(0.0, (float)($it['area_sqft'] ?? 0));
+            $product = $products[(int)($it['products_id'] ?? 0)] ?? null;
+            $parts = self::lineWeightParts($it, $product);
+            $lineWeight = null;
+            if ($basis === 'carton') {
+                if ($coverage <= 0 && $area > 0) {
+                    // Cartons to be confirmed — qty is a placeholder.
+                    $boxesComplete = false;
+                    $sqft += $area; $sqftKnown = true;
+                } else {
+                    $boxes += $qty; $boxesKnown = true;
+                    if ($coverage > 0) { $sqft += $qty * $coverage; $sqftKnown = true; }
+                    elseif ($area > 0) { $sqft += $area; $sqftKnown = true; }
+                    else $sqftComplete = false;
+                    if ($parts['carton_lb'] > 0) {
+                        $lineWeight = $qty * $parts['carton_lb'];
+                    } elseif ($parts['per_sqft_lb'] > 0) {
+                        $cov = $coverage > 0 ? $coverage : $parts['coverage_fallback'];
+                        if ($cov > 0) $lineWeight = $qty * $cov * $parts['per_sqft_lb'];
+                    } elseif ($parts['each_lb'] > 0) {
+                        $lineWeight = $qty * $parts['each_lb'];
+                    }
+                }
+            } elseif ($basis === 'sqft') {
+                $sqft += $qty; $sqftKnown = true;
+                if ($coverage > 0) {
+                    $boxes += (int)ceil($qty / $coverage - 1e-9);
+                    $boxesKnown = true;
+                } else {
+                    $boxesComplete = false;
+                }
+                if ($parts['per_sqft_lb'] > 0) {
+                    $lineWeight = $qty * $parts['per_sqft_lb'];
+                } elseif ($parts['carton_lb'] > 0 && $coverage > 0) {
+                    $lineWeight = $qty / $coverage * $parts['carton_lb'];
+                }
+            } else {
+                if ($parts['each_lb'] > 0) $lineWeight = $qty * $parts['each_lb'];
+            }
+            if ($lineWeight !== null && $lineWeight > 0) {
+                $weight += $lineWeight; $weightKnown = true;
+            } else {
+                $weightComplete = false;
+            }
+        }
+        if (!$anyLine) {
+            $boxesComplete = $sqftComplete = $weightComplete = false;
+        }
+        return [
+            'boxes' => round($boxes, 2), 'boxes_known' => $boxesKnown,
+            'boxes_complete' => $boxesKnown && $boxesComplete,
+            'sqft' => round($sqft, 2), 'sqft_known' => $sqftKnown,
+            'sqft_complete' => $sqftKnown && $sqftComplete,
+            'weight_lb' => round($weight, 2), 'weight_known' => $weightKnown,
+            'weight_complete' => $weightKnown && $weightComplete,
+        ];
+    }
+
+    /**
+     * One-line quantity summary, e.g. "Total boxes/cartons: 88 ·
+     * Total sq ft: 1,541.76 sq ft · Total weight: 3,960 lb".
+     * Customer copies ($forAdmin false) only get complete metrics;
+     * staff also see partial totals, marked as partial. '' when
+     * there is nothing honest to show.
+     */
+    public static function quantityTotalsText(array $items, bool $forAdmin = false): string
+    {
+        $qt = self::quantityTotals($items);
+        $parts = [];
+        if ($qt['boxes_known'] && ($forAdmin || $qt['boxes_complete'])) {
+            $parts[] = 'Total boxes/cartons: '
+                . rtrim(rtrim(number_format($qt['boxes'], 2), '0'), '.')
+                . ($qt['boxes_complete'] ? '' : ' (partial — some lines to be confirmed)');
+        }
+        if ($qt['sqft_known'] && ($forAdmin || $qt['sqft_complete'])) {
+            $parts[] = 'Total sq ft: ' . number_format($qt['sqft'], 2) . ' sq ft'
+                . ($qt['sqft_complete'] ? '' : ' (partial)');
+        }
+        if ($qt['weight_known'] && ($forAdmin || $qt['weight_complete'])) {
+            $parts[] = 'Total weight: ' . number_format(round($qt['weight_lb'])) . ' lb'
+                . ($qt['weight_complete'] ? '' : ' (partial — some lines have no catalog weight)');
+        }
+        return implode(' · ', $parts);
+    }
+
+
+    // -----------------------------------------------------------------
+    // Vapor barrier / Visqueen choice (v1.2.19)
+    // Click-lock flooring over a CONCRETE subfloor generally needs a
+    // 6-mil vapor barrier sheet over the slab under the flooring.
+    // That is a flooring-manufacturer / warranty / installation
+    // instruction, NOT a building-code requirement for a sheet over
+    // an existing slab (code vapor retarders sit under a new slab).
+    // So the choice keys on the install subfloor (concrete / wood /
+    // other / not sure) plus the quoted product; the install state
+    // only changes wording emphasis (high-moisture states get a
+    // stronger recommendation), never a legal claim by state.
+    // Generic and opt-in: fresh installs have it off with no product
+    // or categories set. A shop configures the barrier product
+    // (id or model), roll coverage, trigger category trees and the
+    // product ids that already count as a barrier. Applies
+    // dynamically to already-sent quotes (nothing is rewritten or
+    // re-emailed) until accepted/converted; the customer must add
+    // it, say they already have one, opt out with an acknowledgment,
+    // or record a wood/other subfloor before accepting/paying.
+    // -----------------------------------------------------------------
+    public static function barrierEnabled(): bool
+    {
+        return self::cfg('BARRIER_ENABLED', 'false') === 'true'
+            && self::barrierTriggerCategoryIds() !== [];
+    }
+    public static function barrierLabel(): string
+    {
+        $label = trim(self::cfg('BARRIER_LABEL', ''));
+        return $label !== '' ? $label : 'Vapor barrier';
+    }
+    public static function barrierRequireChoice(): bool
+    {
+        return self::cfg('BARRIER_REQUIRE_CHOICE', 'true') === 'true';
+    }
+    public static function barrierTriggerCategoryIds(): array
+    {
+        return array_values(array_filter(array_map('intval',
+            array_map('trim', explode(',', self::cfg('BARRIER_TRIGGER_CATEGORIES', ''))))));
+    }
+    /** The configured barrier catalog product (id wins, else model). */
+    public static function barrierProduct(): ?array
+    {
+        $id = (int)self::cfg('BARRIER_PRODUCT_ID', '0');
+        if ($id > 0) return self::productRow($id);
+        $model = trim(self::cfg('BARRIER_PRODUCT_MODEL', ''));
+        return $model !== '' ? self::productByModel($model) : null;
+    }
+    /** Product ids that already count as a barrier on a quote. */
+    public static function barrierProductIds(): array
+    {
+        $ids = array_values(array_filter(array_map('intval',
+            array_map('trim', explode(',', self::cfg('BARRIER_PRODUCT_IDS', ''))))));
+        $product = self::barrierProduct();
+        if ($product) $ids[] = (int)$product['products_id'];
+        return array_values(array_unique($ids));
+    }
+    /** Roll coverage (sq ft): setting, else product name/description. */
+    public static function barrierCoverage(?array $product): float
+    {
+        $set = (float)self::cfg('BARRIER_COVERAGE_SQFT', '0');
+        if ($set > 0) return $set;
+        if (!$product) return 0.0;
+        $fromProduct = self::coverageForProduct($product);
+        if ($fromProduct > 1) return $fromProduct;
+        $text = html_entity_decode(preg_replace('/<[^>]+>/', ' ',
+            (string)($product['products_name'] ?? '') . ' '
+            . (string)($product['products_description'] ?? '')), ENT_QUOTES, 'UTF-8');
+        $text = str_replace([",", "\xc2\xa0"], ['', ' '], $text);
+        if (preg_match('/([0-9]+(?:\.[0-9]+)?)\s*(?:sq\.?\s*(?:ft|feet)|sf\b|square\s*feet)\s*(?:\/|per)\s*roll/i', $text, $m)) {
+            return (float)$m[1];
+        }
+        if (preg_match('/([0-9]+(?:\.[0-9]+)?)\s*(?:sq\.?\s*(?:ft|feet)|sf\b|square\s*feet)/i',
+            (string)($product['products_name'] ?? ''), $m)) {
+            return (float)$m[1];
+        }
+        return 0.0;
+    }
+    public static function barrierSubfloors(): array
+    {
+        return ['concrete' => 'Concrete slab', 'wood' => 'Wood subfloor',
+            'other' => 'Other (not concrete)', 'not_sure' => 'Not sure'];
+    }
+    public static function normalizeBarrierSubfloor($value): string
+    {
+        $value = strtolower(trim((string)$value));
+        return isset(self::barrierSubfloors()[$value]) ? $value : '';
+    }
+    public static function barrierStates(): array
+    {
+        return ['AL'=>'Alabama','AK'=>'Alaska','AZ'=>'Arizona','AR'=>'Arkansas','CA'=>'California',
+            'CO'=>'Colorado','CT'=>'Connecticut','DE'=>'Delaware','DC'=>'District of Columbia',
+            'FL'=>'Florida','GA'=>'Georgia','HI'=>'Hawaii','ID'=>'Idaho','IL'=>'Illinois',
+            'IN'=>'Indiana','IA'=>'Iowa','KS'=>'Kansas','KY'=>'Kentucky','LA'=>'Louisiana',
+            'ME'=>'Maine','MD'=>'Maryland','MA'=>'Massachusetts','MI'=>'Michigan','MN'=>'Minnesota',
+            'MS'=>'Mississippi','MO'=>'Missouri','MT'=>'Montana','NE'=>'Nebraska','NV'=>'Nevada',
+            'NH'=>'New Hampshire','NJ'=>'New Jersey','NM'=>'New Mexico','NY'=>'New York',
+            'NC'=>'North Carolina','ND'=>'North Dakota','OH'=>'Ohio','OK'=>'Oklahoma','OR'=>'Oregon',
+            'PA'=>'Pennsylvania','RI'=>'Rhode Island','SC'=>'South Carolina','SD'=>'South Dakota',
+            'TN'=>'Tennessee','TX'=>'Texas','UT'=>'Utah','VT'=>'Vermont','VA'=>'Virginia',
+            'WA'=>'Washington','WV'=>'West Virginia','WI'=>'Wisconsin','WY'=>'Wyoming'];
+    }
+    public static function normalizeBarrierState($value): string
+    {
+        $value = strtoupper(trim((string)$value));
+        return isset(self::barrierStates()[$value]) ? $value : '';
+    }
+    /** True once the v1.2.19 barrier columns exist (pre-upgrade guard). */
+    public static function hasBarrierSchema(): bool
+    {
+        static $has = null;
+        if ($has === null) {
+            global $db;
+            $r = $db->Execute("SHOW COLUMNS FROM " . self::quotesTable()
+                . " LIKE 'barrier_choice'");
+            $has = !$r->EOF;
+        }
+        return $has;
+    }
+    /** Trigger category subtree ids, excluded-name branches pruned. */
+    private static function barrierTriggerCategorySet(): array
+    {
+        static $cache = [];
+        $roots = self::barrierTriggerCategoryIds();
+        $excludeRaw = trim(self::cfg('BARRIER_EXCLUDE_CATEGORY_NAMES', ''));
+        $key = implode(',', $roots) . '|' . strtolower($excludeRaw);
+        if (isset($cache[$key])) return $cache[$key];
+        $set = array_fill_keys($roots, true);
+        if ($roots !== [] && defined('TABLE_CATEGORIES')) {
+            $excludes = array_filter(array_map(static fn($w) => strtolower(trim($w)),
+                explode(',', $excludeRaw)));
+            $children = []; $names = [];
+            $descTable = defined('TABLE_CATEGORIES_DESCRIPTION')
+                ? TABLE_CATEGORIES_DESCRIPTION
+                : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'categories_description');
+            $r = self::q("SELECT c.categories_id, c.parent_id, cd.categories_name FROM "
+                . TABLE_CATEGORIES . " c LEFT JOIN " . $descTable
+                . " cd ON cd.categories_id = c.categories_id AND cd.language_id = 1");
+            while (!$r->EOF) {
+                $children[(int)$r->fields['parent_id']][] = (int)$r->fields['categories_id'];
+                $names[(int)$r->fields['categories_id']] = strtolower((string)($r->fields['categories_name'] ?? ''));
+                $r->MoveNext();
+            }
+            $queue = $roots; $seen = $set;
+            while ($queue !== []) {
+                $parent = array_shift($queue);
+                foreach ($children[$parent] ?? [] as $child) {
+                    if (isset($seen[$child])) continue;
+                    $seen[$child] = true;
+                    $prune = false;
+                    foreach ($excludes as $word) {
+                        if ($word !== '' && strpos($names[$child] ?? '', $word) !== false) { $prune = true; break; }
+                    }
+                    if ($prune) continue;
+                    $set[$child] = true;
+                    $queue[] = $child;
+                }
+            }
+        }
+        return $cache[$key] = $set;
+    }
+    private static function barrierMeta(array $quote): array
+    {
+        $raw = trim((string)($quote['barrier_meta'] ?? ''));
+        $decoded = $raw !== '' ? json_decode($raw, true) : null;
+        return is_array($decoded) ? $decoded : [];
+    }
+    /** Install state: recorded choice, else quote destination state. */
+    private static function barrierInstallState(array $quote): string
+    {
+        $recorded = self::normalizeBarrierState($quote['barrier_install_state'] ?? '');
+        if ($recorded !== '') return $recorded;
+        $metaRaw = trim((string)($quote['fulfillment_meta'] ?? ''));
+        $meta = $metaRaw !== '' ? json_decode($metaRaw, true) : null;
+        if (is_array($meta)) {
+            $dest = self::normalizeBarrierState($meta['dest_state'] ?? '');
+            if ($dest !== '') return $dest;
+        }
+        return '';
+    }
+    /**
+     * Everything the customer page, admin card, email/PDF and the
+     * accept/convert gates need about the barrier on this quote.
+     */
+    public static function barrierInfo(array $quote, ?array $items = null): array
+    {
+        $items = $items ?? self::items((int)($quote['quote_id'] ?? 0));
+        $product = self::barrierEnabled() ? self::barrierProduct() : null;
+        $coverage = self::barrierCoverage($product);
+        $barrierIds = self::barrierEnabled() ? self::barrierProductIds() : [];
+        $triggerSet = self::barrierEnabled() ? self::barrierTriggerCategorySet() : [];
+        $masterCats = [];
+        $pids = [];
+        foreach ($items as $it) {
+            $pid = (int)($it['products_id'] ?? 0);
+            if ($pid > 0) $pids[$pid] = true;
+        }
+        if ($pids !== [] && defined('TABLE_PRODUCTS')) {
+            $r = self::q("SELECT products_id, master_categories_id FROM " . TABLE_PRODUCTS
+                . " WHERE products_id IN (" . implode(',', array_map('intval', array_keys($pids))) . ")");
+            while (!$r->EOF) {
+                $masterCats[(int)$r->fields['products_id']] = (int)$r->fields['master_categories_id'];
+                $r->MoveNext();
+            }
+        }
+        $flooringSqft = 0.0; $triggerLines = 0;
+        $barrierLines = []; $barrierQty = 0.0; $barrierAmount = 0.0;
+        foreach ($items as $it) {
+            $pid = (int)($it['products_id'] ?? 0);
+            $qty = (float)($it['qty'] ?? 0);
+            if ($qty <= 0 || trim((string)($it['products_name'] ?? '')) === '') continue;
+            if ($pid > 0 && in_array($pid, $barrierIds, true)) {
+                $barrierLines[] = $it;
+                $barrierQty += $qty;
+                $barrierAmount += $qty * (float)$it['unit_price'];
+                continue;
+            }
+            if ($pid <= 0 || !isset($triggerSet[$masterCats[$pid] ?? 0])) continue;
+            $triggerLines++;
+            $basis = (string)($it['unit_basis'] ?? 'each');
+            $cov = (float)($it['coverage_sqft'] ?? 0);
+            $area = (float)($it['area_sqft'] ?? 0);
+            if ($basis === 'carton' && $cov > 0) $flooringSqft += $qty * $cov;
+            elseif ($basis === 'sqft') $flooringSqft += $qty;
+            elseif ($area > 0) $flooringSqft += $area;
+            elseif ($cov > 0) $flooringSqft += $qty * $cov;
+        }
+        $flooringSqft = round($flooringSqft, 2);
+        $applicable = self::barrierEnabled() && $triggerLines > 0;
+        $neededQty = ($applicable && $flooringSqft > 0 && $coverage > 0)
+            ? (int)ceil($flooringSqft / $coverage - 1e-9) : 0;
+        $unitPrice = $product ? round((float)$product['products_price'], 2) : 0.0;
+        $productActive = $product && (int)($product['products_status'] ?? 0) === 1;
+        $addAmount = round($neededQty * $unitPrice, 2);
+        // Tax delta of adding (exempt = $0; auto = rate; manual =
+        // the rate implied by the stored tax on the taxable base).
+        $addTax = 0.0;
+        if ($addAmount > 0 && empty($quote['tax_exempt'])) {
+            if (self::taxMode() === 'auto' && empty($quote['tax_override'])) {
+                $addTax = round($addAmount * self::taxRatePercent() / 100, 2);
+            } else {
+                $base = self::taxableBase($quote, $items);
+                $storedTax = (float)($quote['tax_amount'] ?? 0);
+                if ($base > 0 && $storedTax > 0) $addTax = round($addAmount * $storedTax / $base, 2);
+            }
+        }
+        $choice = trim((string)($quote['barrier_choice'] ?? ''));
+        if (!in_array($choice, ['added', 'already_have', 'opt_out', 'not_needed'], true)) $choice = '';
+        $subfloor = self::normalizeBarrierSubfloor($quote['barrier_subfloor'] ?? '');
+        $hasBarrierLine = $barrierLines !== [];
+        $satisfied = $hasBarrierLine
+            || $choice === 'already_have' || $choice === 'opt_out'
+            || ($choice === 'not_needed' && in_array($subfloor, ['wood', 'other'], true));
+        $meta = self::barrierMeta($quote);
+        $installState = self::barrierInstallState($quote);
+        $highStates = array_filter(array_map(static fn($s) => strtoupper(trim($s)),
+            explode(',', self::cfg('BARRIER_HIGH_MOISTURE_STATES', ''))));
+        return [
+            'enabled' => self::barrierEnabled(), 'applicable' => $applicable,
+            'label' => self::barrierLabel(), 'product' => $product,
+            'product_active' => $productActive, 'coverage' => $coverage,
+            'flooring_sqft' => $flooringSqft, 'trigger_lines' => $triggerLines,
+            'needed_qty' => $neededQty, 'unit_price' => $unitPrice,
+            'add_amount' => $addAmount, 'add_tax' => $addTax,
+            'add_total' => round($addAmount + $addTax, 2),
+            'weight_lb' => $product ? round($neededQty * max(0.0, (float)($product['products_weight'] ?? 0)), 2) : 0.0,
+            'has_barrier_line' => $hasBarrierLine, 'barrier_lines' => $barrierLines,
+            'barrier_qty' => $barrierQty, 'barrier_amount' => round($barrierAmount, 2),
+            'choice' => $choice, 'subfloor' => $subfloor,
+            'install_state' => $installState,
+            'high_moisture' => $installState !== '' && in_array($installState, $highStates, true),
+            'ack_at' => (string)($quote['barrier_ack_at'] ?? ''),
+            'ack_by' => (string)($quote['barrier_ack_by'] ?? ''),
+            'ack_text' => (string)($meta['ack_text'] ?? ''),
+            'freight_review' => !empty($meta['freight_review']),
+            'satisfied' => $satisfied,
+            'required' => $applicable && self::barrierRequireChoice() && !$satisfied,
+            'can_add' => $applicable && $productActive && $neededQty > 0,
+            'meta' => $meta,
+        ];
+    }
+    /** Plain-language barrier status for email/PDF/order history. '' = n/a. */
+    public static function barrierText(array $quote, ?array $items = null): string
+    {
+        $info = self::barrierInfo($quote, $items);
+        if (!$info['applicable']) return '';
+        $label = $info['label'];
+        $subfloorText = $info['subfloor'] !== ''
+            ? ' Subfloor: ' . (self::barrierSubfloors()[$info['subfloor']] ?? $info['subfloor']) . '.'
+            : '';
+        $stateText = $info['install_state'] !== ''
+            ? ' Install state: ' . $info['install_state'] . '.' : '';
+        if ($info['has_barrier_line']) {
+            return $label . ': included on this quote ('
+                . self::qty($info['barrier_qty']) . ' x '
+                . self::money($info['barrier_qty'] > 0 ? $info['barrier_amount'] / $info['barrier_qty'] : 0)
+                . ' = ' . self::money($info['barrier_amount']) . ').'
+                . $subfloorText . $stateText
+                . ($info['freight_review']
+                    ? ' Shipping/freight was priced without it and will be re-rated/confirmed before shipping.'
+                    : '');
+        }
+        if ($info['choice'] === 'already_have') {
+            return $label . ': customer already has a vapor barrier — none added.'
+                . $subfloorText . $stateText;
+        }
+        if ($info['choice'] === 'opt_out') {
+            return $label . ': customer opted out and acknowledged that click-lock flooring'
+                . ' over concrete without a vapor barrier may not be covered by the'
+                . ' manufacturer warranty for moisture damage.' . $subfloorText . $stateText;
+        }
+        if ($info['choice'] === 'not_needed' && $info['satisfied']) {
+            return $label . ': not needed — recorded subfloor is not concrete.'
+                . $subfloorText . $stateText;
+        }
+        if ($info['can_add']) {
+            return $label . ': choice needed before accepting — add '
+                . $info['needed_qty'] . ' roll' . ($info['needed_qty'] === 1 ? '' : 's')
+                . ' (' . self::qty($info['coverage']) . ' sq ft/roll, '
+                . self::qty($info['flooring_sqft']) . ' sq ft of flooring) for '
+                . self::money($info['add_amount'])
+                . ($info['add_tax'] > 0 ? ' plus ' . self::money($info['add_tax']) . ' tax' : '')
+                . ', or tell us you already have a barrier / opt out with an acknowledgment'
+                . ' / record a wood or other non-concrete subfloor on the quote page.';
+        }
+        return $label . ': choice needed before accepting — please contact the store.';
+    }
+    /**
+     * Record a barrier choice. $choice: add | remove | already_have |
+     * opt_out | not_needed | save_context | clear_freight.
+     * $actor: customer | admin. Returns [quote|null, error, notice].
+     */
+    public static function applyBarrierChoice(int $quoteId, string $choice,
+        string $subfloor, string $installState, bool $ack,
+        string $actor = 'customer', int $adminId = 0): array
+    {
+        global $db;
+        $quote = self::getQuote($quoteId);
+        if (!$quote) return [null, 'Quote not found.', ''];
+        if (!self::hasBarrierSchema()) return [null, 'Vapor barrier choices are not available yet. Please contact us.', ''];
+        $status = (string)$quote['status'];
+        if (in_array($status, ['converted', 'declined', 'cancelled', 'expired'], true)) {
+            return [null, 'This quote is ' . self::statusLabel($status) . ' and its vapor barrier choice can no longer be changed online. Please contact us.', ''];
+        }
+        if ($actor === 'customer' && !in_array($status, ['sent', 'viewed', 'accepted'], true)) {
+            return [null, 'This quote is not ready yet. We will email you when it is priced.', ''];
+        }
+        $items = self::items($quoteId);
+        $info = self::barrierInfo($quote, $items);
+        if (!$info['applicable']) {
+            return [null, 'No vapor barrier choice applies to the items on this quote.', ''];
+        }
+        $subfloor = self::normalizeBarrierSubfloor($subfloor);
+        if ($subfloor === '') $subfloor = $info['subfloor'];
+        $installState = self::normalizeBarrierState($installState);
+        if ($installState === '') $installState = $info['install_state'];
+        $meta = $info['meta'];
+        $label = $info['label'];
+        $byText = $actor === 'admin' ? 'Staff recorded on behalf of the customer' : 'Customer';
+        $oldTaxableBarrier = 0.0;
+        foreach ($info['barrier_lines'] as $bl) {
+            if (self::itemTaxable($bl)) $oldTaxableBarrier += (float)$bl['qty'] * (float)$bl['unit_price'];
+        }
+        $newChoice = $info['choice'];
+        $ackText = (string)($meta['ack_text'] ?? '');
+        $ackAtSql = !empty($quote['barrier_ack_at']) && $quote['barrier_ack_at'] !== '0000-00-00 00:00:00'
+            ? "'" . zen_db_input((string)$quote['barrier_ack_at']) . "'" : 'NULL';
+        $ackBy = (string)($quote['barrier_ack_by'] ?? '');
+        $history = ''; $notice = '';
+        $deleteBarrierLines = static function () use ($db, $quoteId, $info): void {
+            foreach ($info['barrier_lines'] as $bl) {
+                $db->Execute("DELETE FROM " . self::itemsTable()
+                    . " WHERE quote_id = " . $quoteId . " AND item_id = " . (int)$bl['item_id']);
+            }
+        };
+        if ($choice === 'save_context') {
+            if ($subfloor === '' && $installState === '') {
+                return [null, 'Choose the install subfloor and/or state first.', ''];
+            }
+            $history = $byText . ' recorded install subfloor/state for the vapor barrier choice: '
+                . ($subfloor !== '' ? (self::barrierSubfloors()[$subfloor] ?? $subfloor) : 'subfloor not set')
+                . ($installState !== '' ? ', ' . $installState : '') . '.';
+            $notice = 'Install subfloor/state saved.';
+        } elseif ($choice === 'clear_freight') {
+            if ($actor !== 'admin') return [null, 'Only staff can clear the freight flag.', ''];
+            $meta['freight_review'] = false;
+            $history = 'Staff re-rated/confirmed shipping after the vapor barrier change and cleared the freight flag.';
+            $notice = 'Freight flag cleared.';
+        } elseif ($choice === 'add') {
+            if (!$info['can_add']) {
+                return [null, 'We could not work out the ' . $label . ' quantity for this quote. Please contact us and we will add it for you.', ''];
+            }
+            if ($info['has_barrier_line']
+                && (int)($info['barrier_lines'][0]['products_id'] ?? 0) !== (int)$info['product']['products_id']) {
+                return [null, 'A vapor barrier is already on this quote. Contact us if you want a different one.', ''];
+            }
+            $p = $info['product'];
+            $note = $label . ' added for ' . self::qty($info['flooring_sqft'])
+                . ' sq ft of flooring (' . self::qty($info['coverage']) . ' sq ft/roll).';
+            if ($info['has_barrier_line']) {
+                $bl = $info['barrier_lines'][0];
+                $db->Execute("UPDATE " . self::itemsTable() . " SET products_model = '"
+                    . zen_db_input((string)$p['products_model']) . "', products_name = '"
+                    . zen_db_input((string)$p['products_name']) . "', qty = " . (int)$info['needed_qty']
+                    . ", unit_price = " . $info['unit_price']
+                    . ", coverage_sqft = " . $info['coverage']
+                    . ", unit_basis = 'each', note = '" . zen_db_input($note) . "'"
+                    . (self::hasTaxItemColumn() ? ", taxable = 1" : '')
+                    . " WHERE quote_id = " . $quoteId . " AND item_id = " . (int)$bl['item_id']);
+            } else {
+                self::insertItem($quoteId, [
+                    'products_id' => (int)$p['products_id'], 'name' => (string)$p['products_name'],
+                    'model' => (string)$p['products_model'], 'qty' => (int)$info['needed_qty'],
+                    'unit_price' => $info['unit_price'], 'coverage_sqft' => $info['coverage'],
+                    'unit_basis' => 'each', 'taxable' => 1, 'note' => $note,
+                ]);
+            }
+            $newChoice = 'added'; $ackText = ''; $ackAtSql = 'NOW()'; $ackBy = $actor;
+            $history = $byText . ' added ' . $label . ': ' . $info['needed_qty'] . ' roll'
+                . ($info['needed_qty'] === 1 ? '' : 's') . ' x ' . self::money($info['unit_price'])
+                . ' = ' . self::money($info['add_amount']) . ' for '
+                . self::qty($info['flooring_sqft']) . ' sq ft of flooring'
+                . ($subfloor !== '' ? ' (subfloor: ' . (self::barrierSubfloors()[$subfloor] ?? $subfloor) . ')' : '')
+                . ($installState !== '' ? ' (install state: ' . $installState . ')' : '') . '.';
+            $notice = $label . ' added: ' . $info['needed_qty'] . ' roll'
+                . ($info['needed_qty'] === 1 ? '' : 's') . ' — totals below are updated.';
+        } elseif ($choice === 'remove') {
+            if (!$info['has_barrier_line']) return [null, 'No vapor barrier line is on this quote to remove.', ''];
+            $deleteBarrierLines();
+            $newChoice = ''; $ackText = ''; $ackAtSql = 'NULL'; $ackBy = '';
+            $history = $byText . ' removed the ' . $label . ' line from the quote.';
+            $notice = $label . ' removed — totals below are updated. A vapor barrier choice is still needed before accepting.';
+        } elseif (in_array($choice, ['already_have', 'opt_out', 'not_needed'], true)) {
+            if ($subfloor === '') {
+                return [null, 'Please tell us the install subfloor (concrete, wood, other, or not sure) first.', ''];
+            }
+            if ($choice === 'not_needed' && !in_array($subfloor, ['wood', 'other'], true)) {
+                return [null, '“Not needed” is only for a wood or other non-concrete subfloor. Over concrete, please add the ' . $label . ', tell us you already have a barrier, or opt out with the acknowledgment.', ''];
+            }
+            if ($choice !== 'not_needed' && in_array($subfloor, ['wood'], true)) {
+                return [null, 'Over a wood subfloor no vapor barrier acknowledgment is needed — choose “Not needed — wood/other subfloor” instead.', ''];
+            }
+            if ($choice !== 'not_needed' && !$ack) {
+                return [null, 'Please tick the acknowledgment box so we can record your vapor barrier choice.', ''];
+            }
+            if ($info['has_barrier_line']) $deleteBarrierLines();
+            $newChoice = $choice; $ackAtSql = 'NOW()'; $ackBy = $actor;
+            if ($choice === 'already_have') {
+                $ackText = 'I already have a vapor barrier for this flooring.';
+                $history = $byText . ' recorded: customer already has a vapor barrier (subfloor: '
+                    . (self::barrierSubfloors()[$subfloor] ?? $subfloor)
+                    . ($installState !== '' ? ', install state: ' . $installState : '') . '). No barrier added.';
+                $notice = 'Recorded: you already have a vapor barrier. Nothing was added to the quote.';
+            } elseif ($choice === 'opt_out') {
+                $ackText = 'I understand click-lock flooring over concrete generally needs a 6-mil vapor barrier under the flooring (manufacturer/warranty instruction), and I choose not to add one. I accept that moisture damage without a barrier may not be covered by the manufacturer warranty.';
+                $history = $byText . ' opted out of ' . $label . ' with acknowledgment (subfloor: '
+                    . (self::barrierSubfloors()[$subfloor] ?? $subfloor)
+                    . ($installState !== '' ? ', install state: ' . $installState : '')
+                    . '): ' . $ackText;
+                $notice = 'Recorded: you opted out of the ' . $label . ' with the acknowledgment above.';
+            } else {
+                $ackText = 'Install subfloor is not concrete, so no vapor barrier is needed.';
+                $history = $byText . ' recorded subfloor '
+                    . (self::barrierSubfloors()[$subfloor] ?? $subfloor)
+                    . ($installState !== '' ? ' (' . $installState . ')' : '')
+                    . ' — vapor barrier not needed, no acknowledgment required.';
+                $notice = 'Recorded: ' . (self::barrierSubfloors()[$subfloor] ?? $subfloor)
+                    . ' subfloor — no vapor barrier needed.';
+            }
+        } else {
+            return [null, 'Please choose a vapor barrier option.', ''];
+        }
+        // Freight: a barrier change after pricing changes shipment
+        // weight. Never silently keep the old freight as final —
+        // flag it for staff re-rate/confirmation (the line itself
+        // carries catalog weight, so the rating panel includes it).
+        $freightFlag = !empty($meta['freight_review']);
+        if (in_array($choice, ['add', 'remove', 'already_have', 'opt_out', 'not_needed'], true)
+            && $info['has_barrier_line'] !== ($choice === 'add')
+            && in_array((string)($quote['fulfillment'] ?? ''), ['ship_parcel', 'ship_freight', 'local_delivery', 'job_site'], true)
+            && (in_array($status, ['sent', 'viewed', 'accepted'], true)
+                || (float)($quote['shipping_amount'] ?? 0) > 0)) {
+            $freightFlag = true;
+            $history .= ' Shipping/freight was priced without this change (barrier weight about '
+                . self::qty($info['weight_lb']) . ' lb) — flagged for staff to re-rate/confirm before shipping.';
+            if ($actor === 'customer') {
+                $notice .= ' Shipping/freight on this quote was priced without it, so we will confirm/re-rate freight before shipping and contact you if it changes.';
+            }
+        }
+        if ($choice === 'clear_freight') $freightFlag = false;
+        $meta['freight_review'] = $freightFlag;
+        $meta['flooring_sqft'] = $info['flooring_sqft'];
+        $meta['needed_qty'] = $info['needed_qty'];
+        $meta['coverage_sqft'] = $info['coverage'];
+        $meta['unit_price'] = $info['unit_price'];
+        $meta['weight_lb'] = $info['weight_lb'];
+        if ($info['product']) {
+            $meta['products_id'] = (int)$info['product']['products_id'];
+            $meta['products_model'] = (string)$info['product']['products_model'];
+        }
+        $meta['ack_text'] = $ackText;
+        $meta['recorded_by'] = $actor;
+        // Tax delta from the barrier line change only, so a sent
+        // quote's other tax is never silently recalculated.
+        $freshItems = self::items($quoteId);
+        $freshInfo = self::barrierInfo($quote, $freshItems);
+        $newTaxableBarrier = 0.0;
+        foreach ($freshInfo['barrier_lines'] as $bl) {
+            if (self::itemTaxable($bl)) $newTaxableBarrier += (float)$bl['qty'] * (float)$bl['unit_price'];
+        }
+        $taxSql = '';
+        if (!empty($quote['tax_exempt'])) {
+            $taxSql = ", tax_amount = 0";
+        } elseif (abs($newTaxableBarrier - $oldTaxableBarrier) > 0.004) {
+            $rate = 0.0;
+            if (self::taxMode() === 'auto' && empty($quote['tax_override'])) {
+                $rate = self::taxRatePercent();
+            } else {
+                $base = self::taxableBase($quote, $items);
+                if ($base > 0 && (float)($quote['tax_amount'] ?? 0) > 0) {
+                    $rate = (float)$quote['tax_amount'] / $base * 100;
+                }
+            }
+            $newTax = max(0.0, round((float)($quote['tax_amount'] ?? 0)
+                + ($newTaxableBarrier - $oldTaxableBarrier) * $rate / 100, 2));
+            $taxSql = ", tax_amount = " . $newTax;
+        }
+        $db->Execute("UPDATE " . self::quotesTable() . " SET barrier_choice = '"
+            . zen_db_input($newChoice) . "', barrier_subfloor = '" . zen_db_input($subfloor)
+            . "', barrier_install_state = '" . zen_db_input($installState)
+            . "', barrier_ack_at = " . $ackAtSql . ", barrier_ack_by = '" . zen_db_input($ackBy)
+            . "', barrier_meta = '" . zen_db_input((string)json_encode($meta)) . "'"
+            . $taxSql . ", last_modified = NOW() WHERE quote_id = " . $quoteId);
+        self::refreshTotals($quoteId);
+        if ($history !== '') self::addHistory($quoteId, $status, $history, $adminId, false);
+        $fresh = self::getQuote($quoteId);
+        if ($actor === 'customer' && $choice !== 'save_context') {
+            self::emailAdmin($fresh, 'barrier', $history);
+        }
+        return [$fresh, '', $notice];
+    }
+    /**
+     * After staff edit quote lines by hand: keep the recorded choice
+     * honest (a manually removed barrier re-opens the choice; a
+     * manually added one supersedes an earlier acknowledgment).
+     */
+    public static function barrierReconcileAfterLineEdit(int $quoteId, int $adminId = 0): void
+    {
+        global $db;
+        if (!self::hasBarrierSchema()) return;
+        $quote = self::getQuote($quoteId);
+        if (!$quote) return;
+        $info = self::barrierInfo($quote);
+        if (!$info['applicable']) return;
+        if ($info['choice'] === 'added' && !$info['has_barrier_line']) {
+            $db->Execute("UPDATE " . self::quotesTable()
+                . " SET barrier_choice = '', barrier_ack_at = NULL, barrier_ack_by = ''"
+                . " WHERE quote_id = " . $quoteId);
+            self::addHistory($quoteId, (string)$quote['status'],
+                'Vapor barrier line was removed while editing items — customer choice is open again.', $adminId);
+        } elseif ($info['has_barrier_line']
+            && in_array($info['choice'], ['already_have', 'opt_out', 'not_needed'], true)) {
+            $db->Execute("UPDATE " . self::quotesTable()
+                . " SET barrier_choice = 'added' WHERE quote_id = " . $quoteId);
+            self::addHistory($quoteId, (string)$quote['status'],
+                'Vapor barrier line added while editing items — earlier acknowledgment superseded.', $adminId);
+        }
+    }
+
     /**
      * Payment terms from the customer's installation answer.
      * Materials only = paid in full up front (when the toggle is on);
@@ -1955,8 +3184,8 @@ class ZenxQuoteManager
         }
         if ($methods === []) {
             $methods = ['credit_card' => 'Credit card', 'paypal' => 'PayPal',
-                'cash' => 'Cash', 'check' => 'Check', 'zelle' => 'Zelle',
-                'debit_card' => 'Debit card', 'house_credit' => 'House Credit'];
+                'cash' => 'Cash (at store)', 'check' => 'Check', 'zelle' => 'Zelle',
+                'debit_card' => 'Debit card', 'house_credit' => 'House Credit (approved accounts only)'];
         }
         return $methods;
     }
@@ -2237,6 +3466,16 @@ class ZenxQuoteManager
         if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
             return [null, 'Please enter your name and a valid email address.'];
         }
+        if (!$fromAdmin && self::requireFullName() && !self::isFullName($name)) {
+            return [null, 'Please enter your full name (first and last name).'];
+        }
+        if (!$fromAdmin && self::requireDeliveryAddress()) {
+            $addressData = is_array($data['delivery_address'] ?? null)
+                ? $data['delivery_address']
+                : (is_array($data['questionnaire'] ?? null) ? $data['questionnaire'] : []);
+            $addressError = self::deliveryAddressError($addressData);
+            if ($addressError !== '') return [null, $addressError];
+        }
         if (!$fromAdmin && self::cfg('REQUIRE_PHONE', 'false') === 'true' && trim((string)($data['phone'] ?? '')) === '') {
             return [null, 'Please enter a phone number so we can reach you about this quote.'];
         }
@@ -2326,6 +3565,18 @@ class ZenxQuoteManager
         $neededBy = trim((string)($data['needed_by'] ?? ''));
         $neededSql = preg_match('/^\d{4}-\d{2}-\d{2}$/', $neededBy) ? "'" . $neededBy . "'" : 'NULL';
         $questionnaireData = is_array($data['questionnaire'] ?? null) ? $data['questionnaire'] : [];
+        if (is_array($data['delivery_address'] ?? null)) {
+            $address = self::deliveryAddressFromAnswers($data['delivery_address']);
+            if ($address['street'] !== '' || $address['city'] !== ''
+                || $address['state'] !== '' || $address['zip'] !== '') {
+                $questionnaireData['delivery_street'] = $address['street'];
+                $questionnaireData['delivery_address'] = $address['street'];
+                $questionnaireData['town'] = $address['city'];
+                $questionnaireData['state'] = $address['state'];
+                $questionnaireData['delivery_state'] = $address['state'];
+                $questionnaireData['zip'] = $address['zip'];
+            }
+        }
         if ($fromAdmin && !isset($questionnaireData['source'])) $questionnaireData['source'] = 'admin';
         $questionnaire = $questionnaireData !== []
             ? (string)json_encode($questionnaireData) : '';
@@ -2350,6 +3601,9 @@ class ZenxQuoteManager
         $db->Execute("UPDATE " . self::quotesTable() . " SET quote_number = '" . zen_db_input($number)
             . "' WHERE quote_id = " . $quoteId);
         foreach ($clean as $c) self::insertItem($quoteId, $c);
+        // Transition moldings (v1.2.20): customer type/qty choices
+        // become real priced lines, not just Job answers.
+        self::addMatchedTransitions($quoteId);
         // Tax (v1.2.12): a new quote prefills auto tax in Auto mode
         // unless staff marked it exempt or typed their own tax
         // (override). Manual mode keeps the typed tax (default $0).
@@ -2375,6 +3629,173 @@ class ZenxQuoteManager
         }
         return [$quote, ''];
     }
+
+    // -----------------------------------------------------------------
+    // Transition / molding auto-match (v1.2.20)
+    // The popup asks type + how many (reducer x2 etc.) but that answer
+    // used to sit in Job answers only — staff had to hunt the molding
+    // model and add the line by hand (Sergi Q-20261223-7). Now the
+    // matching molding from the flooring's own collection/color is
+    // added as a real quote line at request time, and staff can run
+    // the same match on an existing quote from quote detail. A match
+    // must be unambiguous (clear top score) or nothing is added and
+    // the type is reported unresolved for staff to pick by hand.
+    // -----------------------------------------------------------------
+
+    /** [['type'=>..,'label'=>..,'qty'=>..], ...] from questionnaire. */
+    public static function transitionRequests(array $quote): array
+    {
+        $a = self::questionnaireAnswers($quote);
+        if (is_array($a['answers'] ?? null)) $a = array_merge($a, $a['answers']);
+        if (($a['transitions'] ?? '') !== 'yes') return [];
+        $labels = ['t_molding' => 'T-molding', 'reducer' => 'Reducer',
+            'stair_nose' => 'Stair nose', 'end_cap' => 'End cap / threshold',
+            'quarter_round' => 'Quarter round / shoe', 'other' => 'Other'];
+        $quantities = is_array($a['transition_quantities'] ?? null)
+            ? $a['transition_quantities'] : [];
+        $out = [];
+        foreach ((array)($a['transition_types'] ?? []) as $type) {
+            $type = (string)$type;
+            if (!isset($labels[$type])) continue;
+            $qty = max(1, (int)($quantities[$type] ?? 1));
+            $out[] = ['type' => $type, 'label' => $labels[$type], 'qty' => $qty];
+        }
+        return $out;
+    }
+
+    /** Best unambiguous molding product for a transition type, or null. */
+    public static function matchTransitionMolding(array $items, string $type): ?array
+    {
+        $keywords = [
+            'reducer' => ['reducer', 'slimtrim', '3-in-1', '3 in 1', 'transition'],
+            't_molding' => ['t-molding', 't molding', 'slimtrim', '3-in-1', '3 in 1'],
+            'stair_nose' => ['stair nose', 'stairnose', 'versaedge'],
+            'end_cap' => ['end cap', 'endcap', 'slimcap', 'threshold'],
+            'quarter_round' => ['quarter round', 'shoe'],
+        ];
+        if (!isset($keywords[$type])) return null;
+        // Base line: the flooring (carton/sqft basis first).
+        $base = null;
+        foreach ($items as $it) {
+            if ((int)($it['products_id'] ?? 0) <= 0) continue;
+            if (in_array(($it['unit_basis'] ?? 'each'), ['carton', 'sqft'], true)) { $base = $it; break; }
+            if ($base === null) $base = $it;
+        }
+        if ($base === null) return null;
+        $baseRow = self::productRow((int)$base['products_id']);
+        if (!$baseRow) return null;
+        $lang = isset($_SESSION['languages_id']) ? (int)$_SESSION['languages_id'] : 1;
+        $mfr = self::q("SELECT manufacturers_id FROM " . TABLE_PRODUCTS
+            . " WHERE products_id = " . (int)$base['products_id'] . " LIMIT 1");
+        $manufacturersId = $mfr->EOF ? 0 : (int)$mfr->fields['manufacturers_id'];
+        // Collection name from the flooring's master category.
+        $collection = '';
+        $cat = self::q("SELECT categories_name FROM " . TABLE_CATEGORIES_DESCRIPTION
+            . " WHERE categories_id = " . (int)$baseRow['master_categories_id']
+            . " AND language_id = " . $lang . " LIMIT 1");
+        if (!$cat->EOF) {
+            $collection = trim(preg_replace('/\s+collection$/i', '',
+                html_entity_decode((string)$cat->fields['categories_name'], ENT_QUOTES, 'UTF-8')));
+        }
+        // Color segment: "... - Old Fashioned MODEL" -> "Old Fashioned".
+        $color = '';
+        $baseName = html_entity_decode((string)$baseRow['products_name'], ENT_QUOTES, 'UTF-8');
+        $model = trim((string)$baseRow['products_model']);
+        if ($model !== '' && str_ends_with($baseName, $model)) {
+            $baseName = trim(substr($baseName, 0, -strlen($model)));
+        }
+        if (str_contains($baseName, ' - ')) {
+            $color = trim(substr($baseName, strrpos($baseName, ' - ') + 3));
+        }
+        $p2c = defined('TABLE_PRODUCTS_TO_CATEGORIES') ? TABLE_PRODUCTS_TO_CATEGORIES
+            : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'products_to_categories');
+        $where = "p.products_status = 1 AND p.products_id <> " . (int)$base['products_id'];
+        if ($manufacturersId > 0) $where .= " AND p.manufacturers_id = " . $manufacturersId;
+        $likes = [];
+        foreach ($keywords[$type] as $kw) {
+            $likes[] = "pd.products_name LIKE '%" . zen_db_input($kw) . "%'";
+        }
+        $r = self::q("SELECT p.products_id, p.products_model, p.products_price,"
+            . " pd.products_name, cd.categories_name"
+            . " FROM " . TABLE_PRODUCTS . " p"
+            . " JOIN " . TABLE_PRODUCTS_DESCRIPTION . " pd ON pd.products_id = p.products_id"
+            . " AND pd.language_id = " . $lang
+            . " LEFT JOIN " . $p2c . " p2c ON p2c.products_id = p.products_id"
+            . " LEFT JOIN " . TABLE_CATEGORIES_DESCRIPTION . " cd"
+            . " ON cd.categories_id = p2c.categories_id AND cd.language_id = " . $lang
+            . " WHERE " . $where . " AND (" . implode(' OR ', $likes) . ")"
+            . " LIMIT 400");
+        $scored = [];
+        while (!$r->EOF) {
+            $f = $r->fields;
+            $name = html_entity_decode((string)$f['products_name'], ENT_QUOTES, 'UTF-8');
+            $catName = html_entity_decode((string)($f['categories_name'] ?? ''), ENT_QUOTES, 'UTF-8');
+            $score = 0;
+            foreach ($keywords[$type] as $kw) {
+                if (stripos($name, $kw) !== false) { $score += 40; break; }
+            }
+            if ($color !== '' && stripos($name, $color) !== false) $score += 50;
+            if ($collection !== '' && stripos($catName, $collection) !== false) $score += 30;
+            if ($collection !== '' && stripos($name, $collection) !== false) $score += 10;
+            if (stripos($catName, 'molding') !== false) $score += 10;
+            if ($type === 'stair_nose' && stripos($name, 'extra tall') !== false) $score -= 25;
+            if ($score > 0) {
+                $pid = (int)$f['products_id'];
+                if (!isset($scored[$pid]) || $score > $scored[$pid]['score']) {
+                    $scored[$pid] = ['score' => $score, 'products_id' => $pid,
+                        'model' => (string)$f['products_model'], 'name' => $name,
+                        'price' => (float)$f['products_price']];
+                }
+            }
+            $r->MoveNext();
+        }
+        if ($scored === []) return null;
+        $ranked = array_values($scored);
+        usort($ranked, static fn($x, $y) => $y['score'] <=> $x['score']);
+        // Require color/collection evidence and a clear winner.
+        if ($ranked[0]['score'] < 80) return null;
+        if (isset($ranked[1]) && $ranked[1]['score'] >= $ranked[0]['score']) return null;
+        return $ranked[0];
+    }
+
+    /**
+     * Add matched molding lines for the customer's transition choices.
+     * Returns [addedLines[], unresolvedLabels[]]. Never duplicates a
+     * product already on the quote.
+     */
+    public static function addMatchedTransitions(int $quoteId, int $adminId = 0): array
+    {
+        $quote = self::getQuote($quoteId);
+        if (!$quote) return [[], []];
+        $requests = self::transitionRequests($quote);
+        if ($requests === []) return [[], []];
+        $items = self::items($quoteId);
+        $existing = [];
+        foreach ($items as $it) $existing[(int)$it['products_id']] = true;
+        $added = []; $unresolved = [];
+        foreach ($requests as $req) {
+            $match = self::matchTransitionMolding($items, $req['type']);
+            if ($match === null) { $unresolved[] = $req['label'] . ' x' . $req['qty']; continue; }
+            if (isset($existing[$match['products_id']])) continue;
+            self::insertItem($quoteId, [
+                'products_id' => $match['products_id'], 'model' => $match['model'],
+                'name' => $match['name'], 'qty' => $req['qty'],
+                'unit_price' => $match['price'], 'unit_basis' => 'each',
+                'note' => 'Auto-matched molding for customer ' . $req['label']
+                    . ' choice — verify before sending.']);
+            $existing[$match['products_id']] = true;
+            $added[] = $req['label'] . ' x' . $req['qty'] . ' -> ' . $match['model'];
+            $items = self::items($quoteId);
+        }
+        if ($added !== []) {
+            self::refreshTotals($quoteId);
+            self::addHistory($quoteId, (string)$quote['status'],
+                'Transition moldings added to items: ' . implode('; ', $added) . '.',
+                $adminId, false);
+        }
+        return [$added, $unresolved];
+    }
+
     public static function insertItem(int $quoteId, array $c): void
     {
         global $db;
@@ -2452,8 +3873,46 @@ class ZenxQuoteManager
             . "', last_modified = NOW()" . $extra . " WHERE quote_id = " . $quoteId);
         self::addHistory($quoteId, $status, $comment !== '' ? $comment : 'Status updated to ' . self::statusLabel($status) . '.', $adminId, $notify);
         $quote = self::getQuote($quoteId);
+        if ($status === 'sent' && $quote) self::markCartContacted($quote);
         if ($notify && $quote) self::emailCustomer($quote, 'status', $comment);
         return $quote;
+    }
+    /**
+     * Sending a quote is contacting the customer: if zenX Cart
+     * Abandonment is installed (its zenx_scart contacted-tracking table
+     * exists), mark the customer contacted so their still-open cart
+     * shows Contacted there instead of Uncontacted. Guest quotes are
+     * matched to an account by email. Best-effort only: a missing
+     * table/account or any error never blocks the quote send.
+     */
+    public static function markCartContacted(array $quote): void
+    {
+        global $db;
+        try {
+            $prefix = defined('DB_PREFIX') ? DB_PREFIX : '';
+            $scart = defined('TABLE_SCART') ? (string)TABLE_SCART : $prefix . 'zenx_scart';
+            $r = self::q("SELECT COUNT(*) AS c FROM information_schema.TABLES"
+                . " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" . zen_db_input($scart) . "'");
+            if ($r->EOF || (int)$r->fields['c'] === 0) return;
+            $customersId = (int)($quote['customers_id'] ?? 0);
+            if ($customersId <= 0) {
+                $email = strtolower(trim((string)($quote['customer_email'] ?? '')));
+                if ($email === '') return;
+                $customers = defined('TABLE_CUSTOMERS') ? (string)TABLE_CUSTOMERS : $prefix . 'customers';
+                $c = self::q("SELECT customers_id FROM " . $customers
+                    . " WHERE LOWER(customers_email_address) = '" . zen_db_input($email) . "'"
+                    . " ORDER BY customers_id LIMIT 1");
+                if ($c->EOF) return;
+                $customersId = (int)$c->fields['customers_id'];
+            }
+            if ($customersId <= 0) return;
+            $today = date('Ymd');
+            $db->Execute("INSERT INTO " . $scart . " (customers_id, dateadded, datemodified) VALUES ("
+                . $customersId . ", '" . $today . "', '" . $today . "')"
+                . " ON DUPLICATE KEY UPDATE datemodified = VALUES(datemodified)");
+        } catch (Throwable $e) {
+            // Contacted-marking must never break sending a quote.
+        }
     }
     /** Snapshot current quote+items as a new version (before a revision). */
     public static function snapshotVersion(int $quoteId, int $adminId = 0): int
@@ -2514,6 +3973,12 @@ class ZenxQuoteManager
                 . ", photo_path = '" . zen_db_input((string)($quote['photo_path'] ?? '')) . "'"
                 . ", photo_name = '" . zen_db_input((string)($quote['photo_name'] ?? '')) . "'"
                 : '')
+            . (array_key_exists('barrier_choice', $quote)
+                ? ", barrier_choice = '" . (($quote['barrier_choice'] ?? '') === 'added' ? 'added' : '') . "'"
+                . ", barrier_subfloor = '" . zen_db_input((string)($quote['barrier_subfloor'] ?? '')) . "'"
+                . ", barrier_install_state = '" . zen_db_input((string)($quote['barrier_install_state'] ?? '')) . "'"
+                . ", barrier_ack_at = NULL, barrier_ack_by = ''"
+                : '')
             . " WHERE quote_id = " . (int)$new['quote_id']);
         self::refreshTotals((int)$new['quote_id']);
         self::addHistory((int)$new['quote_id'], 'draft', 'Duplicated from ' . $quote['quote_number'] . '.', $adminId);
@@ -2540,7 +4005,7 @@ class ZenxQuoteManager
         return html_entity_decode(self::viewUrl($quote), ENT_QUOTES, 'UTF-8');
     }
 
-    private static function sendMail(string $to, string $name, string $subject, string $body, string $fromName = ''): void
+    private static function sendMail(string $to, string $name, string $subject, string $body, string $fromName = '', array $attachments = []): void
     {
         if ($to === '' || !filter_var($to, FILTER_VALIDATE_EMAIL)) return;
         $from = defined('EMAIL_FROM') ? (string)EMAIL_FROM
@@ -2548,11 +4013,135 @@ class ZenxQuoteManager
         $store = $fromName !== '' ? $fromName
             : (defined('STORE_NAME') ? (string)STORE_NAME : 'Store');
         if (function_exists('zen_mail')) {
-            zen_mail($name !== '' ? $name : $to, $to, $subject, $body, $store, $from, [], 'zenx_quote');
+            if ($attachments !== []) {
+                zen_mail($name !== '' ? $name : $to, $to, $subject, $body, $store, $from,
+                    ['EMAIL_MESSAGE_HTML' => '<p>' . nl2br(htmlspecialchars($body, ENT_QUOTES, 'UTF-8')) . '</p>'],
+                    'zenx_quote', $attachments, $store, $from);
+            } else {
+                zen_mail($name !== '' ? $name : $to, $to, $subject, $body, $store, $from, [], 'zenx_quote');
+            }
         } elseif (function_exists('mail')) {
             @mail($to, $subject, $body, 'From: ' . $store . ' <' . $from . '>');
         }
     }
+
+    /** Zelle pay-to from the checkout Zelle module, '' when not set up. */
+    public static function zellePayTo(): string
+    {
+        if (defined('MODULE_PAYMENT_ZELLE_STATUS')
+            && strtolower((string)MODULE_PAYMENT_ZELLE_STATUS) !== 'true') return '';
+        return defined('MODULE_PAYMENT_ZELLE_PAYTO')
+            ? trim((string)MODULE_PAYMENT_ZELLE_PAYTO) : '';
+    }
+
+    /**
+     * The three payment choices, spelled out BEFORE the pay link in
+     * the quote email (v1.2.21) so a customer who has not chosen yet
+     * sees the no-fee ways first and is not scared off by the card
+     * service fee on the pay link:
+     *   1. Check — due now, NO service fee (fee eliminated), with
+     *      the Check Authorization form attached to the quote email.
+     *   2. Zelle — due now, NO service fee.
+     *   3. Card/PayPal on the pay link — due now including the fee.
+     * $formState: attached | sent_before | ask.
+     */
+    public static function paymentChoicesText(array $quote, string $formState = 'ask'): string
+    {
+        $t = self::totals($quote, self::items((int)$quote['quote_id']));
+        $methods = self::paymentMethods();
+        $feePct = $t['fee_percent'] > 0 ? self::qty($t['fee_percent']) . '%' : '';
+        $due = $t['terms_label'];
+        $lines = ['HOW TO PAY — TAKE YOUR PICK', ''];
+        if ($t['payment_method'] !== '') {
+            $lines[] = 'You picked ' . $t['payment_label'] . ' — you can still choose a'
+                . ' different way below before you accept.';
+            $lines[] = '';
+        } elseif ($feePct !== '') {
+            $lines[] = 'You have not chosen how to pay yet, and you do not have to pay'
+                . ' by card. The first two ways have NO service fee:';
+            $lines[] = '';
+        }
+        $n = 1;
+        if (isset($methods['check'])) {
+            $lines[] = $n++ . '. Pay by CHECK — ' . $due . ': ' . self::money($t['due_now'])
+                . ($feePct !== '' ? ' (NO service fee — paying by check eliminates the '
+                    . $feePct . ' fee and saves you ' . self::money($t['fee_due']) . ')' : ' (no service fee)');
+            if ($formState === 'attached') {
+                $lines[] = '   The Check Authorization form is ATTACHED to this email'
+                    . ' (the Credit Card Authorization form is attached too, in case you'
+                    . ' prefer that way). Print the check form, fill it out and sign it,'
+                    . ' and attach a voided check.';
+            } elseif ($formState === 'sent_before') {
+                $lines[] = '   Use the Check Authorization form attached to your quote'
+                    . ' email (reply and we will resend it if you need another copy).'
+                    . ' Print it, fill it out and sign it, and attach a voided check.';
+            } else {
+                $lines[] = '   Reply to this email or call us and we will send you the'
+                    . ' Check Authorization form to print, fill out and sign, with a'
+                    . ' voided check attached.';
+            }
+            $lines[] = '   For your security, please do not send the completed form or'
+                . ' your bank information by regular email — call us and we will arrange'
+                . ' a secure way to get it to us. Your order is held until the check'
+                . ' funds clear, then we release it.';
+            $lines[] = '';
+        }
+        if (isset($methods['zelle'])) {
+            $lines[] = $n++ . '. Pay by ZELLE — ' . $due . ': ' . self::money($t['due_now'])
+                . ' (NO service fee)';
+            $zelle = self::zellePayTo();
+            if ($zelle !== '') {
+                $lines[] = '   Send it to ' . $zelle . ' and put quote '
+                    . $quote['quote_number'] . ' in the memo so we can match it to your'
+                    . ' quote. Please note: many banks set a daily Zelle limit, so a'
+                    . ' large payment may need to be split over more than one day — if'
+                    . ' your bank will not let the full amount go at once, paying by'
+                    . ' check (option 1) avoids the limit. We release your order once'
+                    . ' the full amount has arrived in our account.';
+            } else {
+                $lines[] = '   Reply to this email or call us for the Zelle pay-to, and'
+                    . ' put quote ' . $quote['quote_number'] . ' in the memo. We release'
+                    . ' your order once the full amount has arrived in our account.';
+            }
+            $lines[] = '';
+        }
+        [$feeLabels, $freeLabels] = self::paymentFeeMethodLabels();
+        if ($feeLabels !== []) {
+            $lines[] = $n++ . '. Pay ONLINE by ' . implode(' or ', $feeLabels)
+                . ' — ' . $due . ': ' . self::money($t['due_now_with_fee'])
+                . ($feePct !== '' ? ' (includes the ' . $feePct . ' service fee of '
+                    . self::money($t['fee_due']) . ')' : '');
+            $lines[] = '   Use your quote / pay link below, choose '
+                . implode(' or ', $feeLabels) . ', and accept. Nothing is charged'
+                . ' until you finish checkout.';
+            $lines[] = '';
+        }
+        $otherFree = [];
+        foreach ($methods as $key => $label) {
+            if ($key === 'check' || $key === 'zelle') continue;
+            if (!self::paymentFeeApplies($key)) $otherFree[] = $label;
+        }
+        if ($otherFree !== []) {
+            $lines[] = 'Also no service fee at ' . self::money($t['due_now']) . ': '
+                . implode(', ', $otherFree) . ' — choose on the quote page or call us.';
+            $lines[] = '';
+        }
+        if ($t['balance'] > 0) {
+            $lines[] = $t['balance_label'] . ': ' . self::money($t['balance'])
+                . ($feePct !== '' ? ' (plus the ' . $feePct . ' service fee only if that'
+                    . ' balance is paid by ' . implode(' or ', $feeLabels) . ')' : '') . '.';
+            $lines[] = '';
+        }
+        return rtrim(implode("\n", $lines));
+    }
+
+    /** Attach the check + credit-card authorization forms to the sent quote email? */
+    public static function attachPaymentForms(): bool
+    {
+        return self::cfg('ATTACH_PAYMENT_FORMS', 'true') === 'true'
+            && method_exists(self::class, 'paymentFormPdf');
+    }
+
     public static function quoteText(array $quote): string
     {
         $items = self::items((int)$quote['quote_id']);
@@ -2569,6 +4158,10 @@ class ZenxQuoteManager
             if ($ctx !== '') $lines[] = '  ' . $ctx;
             if (trim((string)$it['note']) !== '') $lines[] = '  ' . $it['note'];
         }
+        $qtyTotals = self::quantityTotalsText($items);
+        if ($qtyTotals !== '') $lines[] = $qtyTotals;
+        $barrierText = self::barrierText($quote, $items);
+        if ($barrierText !== '') $lines[] = $barrierText;
         $lines[] = 'Subtotal: ' . self::money($t['subtotal']);
         if ($t['discount'] > 0) $lines[] = 'Discount: -' . self::money($t['discount']);
         $fulfillment = self::normalizeFulfillment($quote['fulfillment'] ?? '');
@@ -2584,8 +4177,11 @@ class ZenxQuoteManager
             . ': ' . self::money($t['shipping']);
         $lines[] = self::taxLabel($t) . ': ' . self::money($t['tax'])
             . (!empty($t['tax_exempt']) ? ' (exempt)' : '');
-        $lines[] = 'Total: ' . self::money($t['total']);
-        $lines[] = $t['terms_label'] . ': ' . self::money($t['due_now']);
+        $lines[] = ($t['fee_percent'] > 0 ? 'Total before payment-method service fee: ' : 'Total: ')
+            . self::money($t['total']);
+        if (!($t['fee_percent'] > 0 && $t['payment_method'] === '')) {
+            $lines[] = $t['terms_label'] . ': ' . self::money($t['due_now']);
+        }
         if ($t['balance'] > 0) {
             $lines[] = $t['balance_label'] . ': ' . self::money($t['balance']);
         }
@@ -2607,11 +4203,12 @@ class ZenxQuoteManager
                     . ' adds a ' . $pct . ' service fee (' . self::money($t['fee_due'])
                     . ' on the amount due now).';
             } else {
-                $lines[] = 'How will you be paying? Paying by ' . implode(' or ', $feeLabels)
-                    . ' adds a ' . $pct . ' service fee (' . self::money($t['fee_due'])
-                    . ' on the amount due now, ' . self::money($t['due_now_with_fee']) . ' due now in total). '
-                    . 'Paying by ' . implode(', ', $freeLabels) . ' has no service fee ('
-                    . self::money($t['due_now']) . ' due now). You will choose on the quote page before accepting.';
+                $lines[] = 'Payment method: not chosen yet — you will choose it on the quote page before accepting.';
+                $lines[] = $t['terms_label'] . ' by ' . implode(', ', $freeLabels)
+                    . ' (no service fee): ' . self::money($t['due_now']);
+                $lines[] = $t['terms_label'] . ' by ' . implode(' or ', $feeLabels)
+                    . ' (includes ' . $pct . ' service fee of ' . self::money($t['fee_due']) . '): '
+                    . self::money($t['due_now_with_fee']);
             }
         }
         return implode("\n", $lines);
@@ -2664,7 +4261,9 @@ class ZenxQuoteManager
                 $lines[] = (string)$quote['customer_message'];
             }
             $lines[] = '';
-            $lines[] = 'Accept, decline, or ask a question here (no login needed):';
+            $lines[] = self::paymentChoicesText($quote, 'sent_before');
+            $lines[] = '';
+            $lines[] = 'Your quote / pay link (accept, decline, or ask a question — no login needed):';
         }
         $lines[] = self::plainUrl($quote);
         $terms = trim(self::cfg('TERMS', ''));
@@ -2692,6 +4291,58 @@ class ZenxQuoteManager
         return [$subject, implode("\n", $lines)];
     }
 
+    /**
+     * [subject, body, attachments] for the quote email staff send
+     * with Save & send quote. Preview and send share this builder,
+     * so what staff proof is exactly what the customer gets.
+     * Callers previewing a not-yet-sent quote pass a copy with
+     * status 'sent' so the subject matches the sent email.
+     */
+    public static function sentQuoteEmail(array $quote): array
+    {
+        $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
+        $subject = $store . ' quote ' . $quote['quote_number'] . ' — '
+            . self::statusLabel((string)$quote['status']);
+        $lines = ['Hello ' . ($quote['customer_name'] !== '' ? $quote['customer_name'] : 'there') . ',', ''];
+        $lines[] = 'Your quote ' . $quote['quote_number'] . ' is ready:';
+        $lines[] = '';
+        $lines[] = self::quoteText($quote);
+        if (trim((string)$quote['customer_message']) !== '') {
+            $lines[] = '';
+            $lines[] = (string)$quote['customer_message'];
+        }
+        $exp = trim((string)($quote['expiry_date'] ?? ''));
+        if ($exp !== '' && $exp !== '0000-00-00') {
+            $lines[] = '';
+            $lines[] = 'This quote is valid until ' . date('F j, Y', strtotime($exp)) . '.';
+        }
+        $lines[] = '';
+        $lines[] = self::paymentChoicesText($quote,
+            self::attachPaymentForms() ? 'attached' : 'ask');
+        $lines[] = '';
+        $lines[] = 'Your quote / pay link (accept, decline, or ask a question — no login needed):';
+        $lines[] = self::plainUrl($quote);
+        $terms = trim(self::cfg('TERMS', ''));
+        if ($terms !== '') {
+            $lines[] = '';
+            $lines[] = $terms;
+        }
+        $lines[] = '';
+        $lines[] = 'Thank you,';
+        $lines[] = $store;
+        $attachments = [];
+        if (self::attachPaymentForms()) {
+            foreach (['check', 'credit_card'] as $formKind) {
+                $attachments[] = ['raw_data' => self::paymentFormPdf($quote, $formKind),
+                    'name' => ($formKind === 'check' ? 'check' : 'credit-card')
+                        . '-authorization-quote-'
+                        . preg_replace('/[^A-Za-z0-9-]+/', '-', (string)$quote['quote_number']) . '.pdf',
+                    'mime_type' => 'application/pdf'];
+            }
+        }
+        return [$subject, implode("\n", $lines), $attachments];
+    }
+
     public static function emailCustomer(array $quote, string $kind, string $note = '', bool $force = false): void
     {
         if (!$force && self::cfg('EMAIL_CUSTOMER', 'true') !== 'true') return;
@@ -2700,6 +4351,12 @@ class ZenxQuoteManager
             $fromName = trim(self::cfg('REMINDER_FROM_NAME', ''));
             self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
                 $subject, $body, $fromName);
+            return;
+        }
+        if ($kind === 'sent') {
+            [$subject, $body, $attachments] = self::sentQuoteEmail($quote);
+            self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
+                $subject, $body, '', $attachments);
             return;
         }
         $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
@@ -2715,22 +4372,6 @@ class ZenxQuoteManager
                 $lines[] = '';
             }
             $lines[] = 'You can view it any time here:';
-        } elseif ($kind === 'sent') {
-            $lines[] = 'Your quote '
-                . $quote['quote_number'] . ' is ready:';
-            $lines[] = '';
-            $lines[] = self::quoteText($quote);
-            if (trim((string)$quote['customer_message']) !== '') {
-                $lines[] = '';
-                $lines[] = (string)$quote['customer_message'];
-            }
-            $exp = trim((string)($quote['expiry_date'] ?? ''));
-            if ($exp !== '' && $exp !== '0000-00-00') {
-                $lines[] = '';
-                $lines[] = 'This quote is valid until ' . date('F j, Y', strtotime($exp)) . '.';
-            }
-            $lines[] = '';
-            $lines[] = 'Accept, decline, or ask a question here (no login needed):';
         } else {
             $lines[] = 'Your quote ' . $quote['quote_number'] . ' is now: ' . self::statusLabel((string)$quote['status']) . '.';
             if ((int)$quote['orders_id'] > 0) $lines[] = 'Order number: #' . (int)$quote['orders_id'];
@@ -2739,16 +4380,247 @@ class ZenxQuoteManager
         }
         if ($note !== '' && $kind === 'status') { $lines[] = ''; $lines[] = $note; }
         $lines[] = self::plainUrl($quote);
-        $terms = trim(self::cfg('TERMS', ''));
-        if ($terms !== '' && $kind === 'sent') {
-            $lines[] = '';
-            $lines[] = $terms;
-        }
         $lines[] = '';
         $lines[] = 'Thank you,';
         $lines[] = $store;
         self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'], $subject, implode("\n", $lines));
     }
+
+    // -----------------------------------------------------------------
+    // Payment authorization forms (v1.2.18)
+    // Staff send a quote-specific check or credit-card authorization
+    // form from quote detail: preview first, confirm, then email with
+    // the PDF attached. The email always lays out the customer's
+    // choices with clear totals: the attached form, Zelle (no fee,
+    // when a Zelle pay-to is configured), or the quote pay link by
+    // card/PayPal (service fee included in that total). No bank or
+    // card numbers are collected online or stored.
+    // -----------------------------------------------------------------
+
+    /**
+     * [subject, body, attachment filename] for a payment-form email.
+     * $kind: check | credit_card. Preview and send share this text so
+     * what staff proof is exactly what the customer gets.
+     */
+    public static function paymentFormEmail(array $quote, string $kind, string $note = ''): array
+    {
+        $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
+        $t = self::totals($quote, self::items((int)$quote['quote_id']));
+        $feePct = $t['fee_percent'] > 0 ? self::qty($t['fee_percent']) . '%' : '';
+        $dueLabel = $t['terms_label'];
+        $isCheck = $kind !== 'credit_card';
+        $formName = $isCheck ? 'Check Authorization' : 'Credit Card Authorization';
+        $subject = 'Quote ' . $quote['quote_number'] . ' — '
+            . ($isCheck && $feePct !== ''
+                ? 'pay by check and save the ' . $feePct . ' service fee'
+                : 'payment form attached');
+        $lines = ['Hello ' . ($quote['customer_name'] !== '' ? $quote['customer_name'] : 'there') . ',', ''];
+        $lines[] = 'Following up on quote ' . $quote['quote_number'] . ' from ' . rtrim($store, '.') . '.';
+        $lines[] = 'You have a choice of how to pay — here are the totals for each way:';
+        $barrierText = self::barrierText($quote);
+        if ($barrierText !== '') { $lines[] = ''; $lines[] = $barrierText; }
+        $lines[] = '';
+        if ($isCheck) {
+            $lines[] = '1. Pay by check — ' . $dueLabel . ': ' . self::money($t['due_now'])
+                . ($feePct !== '' ? ' (no service fee — you save ' . self::money($t['fee_due']) . ')' : '');
+            $lines[] = '   The ' . $formName . ' form is attached. Print it, fill it out and sign it,'
+                . ' and attach a voided check. For your security, please do not send the completed'
+                . ' form or your bank information by regular email — call us and we will arrange a'
+                . ' secure way to get it to us. Your order is held until the check funds clear,'
+                . ' then we release it.';
+        } else {
+            $lines[] = '1. Pay by credit card using the attached form — ' . $dueLabel . ': '
+                . self::money($t['due_now_with_fee'])
+                . ($feePct !== '' ? ' (includes the ' . $feePct . ' service fee of '
+                    . self::money($t['fee_due']) . ')' : '');
+            $lines[] = '   The ' . $formName . ' form is attached. Print it, fill it out and sign it.'
+                . ' For your security, please do not send the completed form or your card number'
+                . ' by regular email — call us and we will arrange a secure way to get it to us.';
+        }
+        $n = 2;
+        $zelle = self::zellePayTo();
+        if ($zelle !== '') {
+            $lines[] = '';
+            $lines[] = $n++ . '. Pay by Zelle — ' . $dueLabel . ': ' . self::money($t['due_now'])
+                . ' (no service fee)';
+            $lines[] = '   Send it to ' . $zelle . ' and put quote ' . $quote['quote_number']
+                . ' in the memo so we can match it to your quote. Please note: many banks set a'
+                . ' daily Zelle limit, so a large payment may need to be split over more than one'
+                . ' day — if your bank will not let the full amount go at once, paying by check'
+                . ' (option 1) avoids the limit. We release your order once the full amount has'
+                . ' arrived in our account.';
+        }
+        $lines[] = '';
+        $lines[] = $n . '. Pay online by card or PayPal — ' . $dueLabel . ': '
+            . self::money($t['due_now_with_fee'])
+            . ($feePct !== '' ? ' (includes the ' . $feePct . ' service fee of '
+                . self::money($t['fee_due']) . ')' : '');
+        $lines[] = '   Use your quote link, choose Credit card or PayPal, and accept:';
+        $lines[] = '   ' . self::plainUrl($quote);
+        if ($t['balance'] > 0) {
+            $lines[] = '';
+            $lines[] = $t['balance_label'] . ': ' . self::money($t['balance'])
+                . ($feePct !== '' ? ' (plus the ' . $feePct
+                    . ' service fee if that balance is paid by card or PayPal)' : '') . '.';
+        }
+        if (trim($note) !== '') { $lines[] = ''; $lines[] = trim($note); }
+        $lines[] = '';
+        $lines[] = 'Any questions, just reply to this email or call us.';
+        $lines[] = '';
+        $lines[] = 'Thank you,';
+        $lines[] = $store;
+        $address = defined('STORE_NAME_ADDRESS') ? trim((string)STORE_NAME_ADDRESS) : '';
+        if ($address !== '') $lines[] = $address;
+        foreach (['STORE_TELEPHONE_CUSTSERVICE', 'STORE_TELEPHONE_CUST_SERVICE', 'STORE_PHONE'] as $const) {
+            if (defined($const) && trim((string)constant($const)) !== '') {
+                $lines[] = trim((string)constant($const));
+                break;
+            }
+        }
+        $file = ($isCheck ? 'check' : 'credit-card') . '-authorization-quote-'
+            . preg_replace('/[^A-Za-z0-9-]+/', '-', (string)$quote['quote_number']) . '.pdf';
+        return [$subject, implode("\n", $lines), $file];
+    }
+
+    /** One-page quote-specific authorization form PDF (check or card). */
+    public static function paymentFormPdf(array $quote, string $kind): string
+    {
+        $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Store';
+        $t = self::totals($quote, self::items((int)$quote['quote_id']));
+        $isCheck = $kind !== 'credit_card';
+        $amount = self::money($isCheck ? $t['due_now'] : $t['due_now_with_fee']);
+        $title = $isCheck ? 'CHECK AUTHORIZATION' : 'CREDIT CARD AUTHORIZATION';
+        $cmds = [];
+        $text = static function ($x, $y, $size, $bold, $str) use (&$cmds) {
+            $str = str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'],
+                iconv('UTF-8', 'Windows-1252//TRANSLIT', (string)$str) ?: (string)$str);
+            $cmds[] = 'BT /' . ($bold ? 'F2' : 'F1') . ' ' . $size
+                . ' Tf ' . $x . ' ' . $y . ' Td (' . $str . ') Tj ET';
+        };
+        $line = static function ($x1, $y, $x2) use (&$cmds) {
+            $cmds[] = '0.6 w ' . $x1 . ' ' . $y . ' m ' . $x2 . ' ' . $y . ' l S';
+        };
+        $wrap = static function ($str, $width) {
+            return explode("\n", wordwrap((string)$str, $width, "\n", false));
+        };
+        $text(48, 748, 15, true, $store);
+        $text(330, 748, 14, true, $title);
+        $y = 728;
+        $address = defined('STORE_NAME_ADDRESS') ? trim((string)STORE_NAME_ADDRESS) : '';
+        foreach (preg_split('/\R/', $address) ?: [] as $l) {
+            if (trim($l) === '') continue;
+            $text(48, $y, 9.5, false, trim($l)); $y -= 12;
+        }
+        $y = min($y, 706);
+        $line(48, $y, 564); $y -= 22;
+        $intro = $isCheck
+            ? 'I authorize ' . $store . ' to debit my bank account for the quote below. '
+              . 'I have attached a voided check. I understand the order is held until the funds clear.'
+            : 'I authorize ' . $store . ' to charge my credit card for the quote below.';
+        foreach ($wrap($intro, 92) as $l) { $text(48, $y, 10.5, false, $l); $y -= 14; }
+        $y -= 10;
+        $fields = [
+            ['Customer / business name', (string)$quote['customer_name']],
+            ['Email', (string)$quote['customer_email']],
+            ['Phone', (string)($quote['customer_phone'] ?? '')],
+            ['Quote number', (string)$quote['quote_number']],
+            ['Amount authorized', $amount . '  (' . $t['terms_label'] . ')'],
+        ];
+        if ($t['balance'] > 0) {
+            $fields[] = [$t['balance_label'], self::money($t['balance'])];
+        }
+        if (!$isCheck && $t['fee_percent'] > 0) {
+            $fields[] = ['Includes service fee', self::qty($t['fee_percent']) . '% = '
+                . self::money($t['fee_due'])];
+        }
+        foreach ($fields as [$label, $value]) {
+            $text(48, $y, 9, true, $label);
+            $text(220, $y, 10.5, false, $value);
+            $line(216, $y - 3, 564);
+            $y -= 26;
+        }
+        $y -= 6;
+        if ($isCheck) {
+            $blank = ['Bank name', 'Name on account', 'Routing number', 'Account number',
+                'Check number (from voided check)'];
+        } else {
+            $blank = ['Name on card', 'Card number', 'Expiration (MM/YY)', 'Security code',
+                'Billing ZIP'];
+        }
+        foreach ($blank as $label) {
+            $text(48, $y, 9, true, $label);
+            $line(216, $y - 3, 564);
+            $y -= 26;
+        }
+        $y -= 14;
+        $text(48, $y, 9, true, 'Signature'); $line(216, $y - 3, 420);
+        $text(436, $y, 9, true, 'Date'); $line(466, $y - 3, 564);
+        $y -= 34;
+        $warn = 'For your security, do not return this completed form by regular email. '
+            . 'Call the store and we will arrange a secure way to send it'
+            . ($isCheck ? ' with your voided check.' : '.');
+        foreach ($wrap($warn, 92) as $l) { $text(48, $y, 9.5, true, $l); $y -= 13; }
+        $stream = implode("\n", $cmds);
+        $objs = [];
+        $objs[] = '<< /Type /Catalog /Pages 2 0 R >>';
+        $objs[] = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
+        $objs[] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
+            . '/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
+        $objs[] = '<< /Length ' . strlen($stream) . " >>\nstream\n" . $stream . "\nendstream";
+        $pdf = "%PDF-1.4\n";
+        $offsets = [];
+        foreach ($objs as $i => $obj) {
+            $offsets[] = strlen($pdf);
+            $pdf .= ($i + 1) . " 0 obj\n" . $obj . "\nendobj\n";
+        }
+        $xref = strlen($pdf);
+        $pdf .= 'xref' . "\n0 " . (count($objs) + 1) . "\n0000000000 65535 f \n";
+        foreach ($offsets as $off) $pdf .= sprintf("%010d 00000 n \n", $off);
+        $pdf .= 'trailer << /Size ' . (count($objs) + 1) . ' /Root 1 0 R >>'
+            . "\nstartxref\n" . $xref . "\n%%EOF";
+        return $pdf;
+    }
+
+    /**
+     * Email the payment form (PDF attached) after staff preview/confirm.
+     * Returns [sent, message]. Logged in the quote timeline.
+     */
+    public static function sendPaymentForm(int $quoteId, string $kind, string $note = '', int $adminId = 0): array
+    {
+        $quote = self::getQuote($quoteId);
+        if (!$quote) return [false, 'Quote not found'];
+        $to = trim((string)$quote['customer_email']);
+        if (!filter_var($to, FILTER_VALIDATE_EMAIL)) {
+            return [false, 'This quote has no valid customer email address.'];
+        }
+        if (self::items($quoteId) === []) return [false, 'Add at least one line first.'];
+        [$subject, $body, $file] = self::paymentFormEmail($quote, $kind, $note);
+        $pdf = self::paymentFormPdf($quote, $kind);
+        $from = defined('EMAIL_FROM') && trim((string)EMAIL_FROM) !== ''
+            ? (string)EMAIL_FROM
+            : (defined('STORE_OWNER_EMAIL_ADDRESS') ? (string)STORE_OWNER_EMAIL_ADDRESS : '');
+        $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Store';
+        $sent = false;
+        if (function_exists('zen_mail')) {
+            $result = zen_mail((string)$quote['customer_name'], $to, $subject, $body,
+                $store, $from,
+                ['EMAIL_MESSAGE_HTML' => '<p>' . nl2br(htmlspecialchars($body, ENT_QUOTES, 'UTF-8')) . '</p>'],
+                'zenx_quote',
+                [['raw_data' => $pdf, 'name' => $file, 'mime_type' => 'application/pdf']],
+                $store, $from);
+            $sent = ($result === '' || $result === true);
+        }
+        $label = $kind === 'credit_card' ? 'Credit Card Authorization' : 'Check Authorization';
+        self::addHistory($quoteId, (string)$quote['status'],
+            $label . ' form email ' . ($sent ? 'sent to ' . $to : 'FAILED to send to ' . $to)
+            . ' (attachment ' . $file . ').', $adminId, $sent);
+        return [$sent, $sent
+            ? $label . ' form emailed to ' . $to . ' with ' . $file . ' attached.'
+            : 'The form email failed to send — check the store mail settings and try again.'];
+    }
+
     public static function emailAdmin(array $quote, string $kind, string $note = ''): void
     {
         if (self::cfg('EMAIL_ADMIN', 'true') !== 'true') return;
@@ -2760,6 +4632,7 @@ class ZenxQuoteManager
             'declined' => 'Quote ' . $quote['quote_number'] . ' declined',
             'question' => 'Question on quote ' . $quote['quote_number'],
             'converted' => 'Quote ' . $quote['quote_number'] . ' converted to order #' . (int)$quote['orders_id'],
+            'barrier' => 'Quote ' . $quote['quote_number'] . ' vapor barrier choice recorded',
         ];
         $subject = $subjects[$kind] ?? ('Quote ' . $quote['quote_number'] . ' update');
         $body = $subject . ".\n\nCustomer: " . $quote['customer_name'] . ' <' . $quote['customer_email'] . '>'
@@ -3309,6 +5182,12 @@ class ZenxQuoteManager
         }
         $items = self::items((int)$quote['quote_id']);
         if ($items === []) return ['', 'This quote has no items.'];
+        // Vapor barrier choice (v1.2.19): add / already have /
+        // opt-out acknowledgment / wood-other subfloor, before pay.
+        $barrierInfo = self::barrierInfo($quote, $items);
+        if ($barrierInfo['required']) {
+            return ['', 'Please make your ' . $barrierInfo['label'] . ' choice above before accepting: add it, tell us you already have a vapor barrier, opt out with the acknowledgment, or record a wood/other subfloor.'];
+        }
         // Payment choice: posted choice wins, else the stored/admin
         // preset. When a service fee is configured the customer must
         // pick before accepting, so the fee is never a surprise.
@@ -3368,6 +5247,7 @@ class ZenxQuoteManager
             'fee_due' => $t['fee_due'],
             'fee_applies' => $t['fee_applies'],
             'prices' => $priceMap,
+            'barrier_text' => self::barrierText($quote, $items),
         ];
         // Preselect the matching checkout payment method when the
         // store has it installed; the customer can still switch at
@@ -3389,6 +5269,10 @@ class ZenxQuoteManager
         if ((int)$quote['orders_id'] > 0) return [(int)$quote['orders_id'], ''];
         $items = self::items((int)$quote['quote_id']);
         if ($items === []) return [0, 'This quote has no items.'];
+        $barrierInfo = self::barrierInfo($quote, $items);
+        if ($barrierInfo['required']) {
+            return [0, 'Record the customer ' . $barrierInfo['label'] . ' choice first (add it, already has a barrier, opt-out acknowledgment, or wood/other subfloor) — see the Vapor barrier card on this quote.'];
+        }
         $t = self::totals($quote, $items);
         $name = (string)$quote['customer_name'];
         $currency = defined('DEFAULT_CURRENCY') ? (string)DEFAULT_CURRENCY : 'USD';
@@ -3410,17 +5294,47 @@ class ZenxQuoteManager
             . zen_db_input($currency) . "',1," . ($t['fee_applies'] ? $t['total_with_fee'] : $t['total']) . "," . $t['tax'] . ",1,NOW(),NOW())");
         $orderId = (int)$db->Insert_ID();
         foreach ($items as $it) {
+            // Order/stock units mirror normal checkout (v1.2.20):
+            // carton lines priced per sq ft order as total coverage
+            // at the per-sq-ft price, so stock deduction below moves
+            // the same quantity checkout would. Direct conversion
+            // used to skip stock entirely.
+            $orderQty = (float)$it['qty'];
+            $orderPrice = (float)$it['unit_price'];
+            if (($it['unit_basis'] ?? 'each') === 'carton'
+                && (float)($it['coverage_sqft'] ?? 0) > 0
+                && self::cfg('AREA_PRICE_BASIS', 'per_sqft') !== 'per_carton') {
+                $orderQty = round((float)$it['qty'] * (float)$it['coverage_sqft'], 2);
+                $orderPrice = round((float)$it['unit_price'] / (float)$it['coverage_sqft'], 4);
+            }
             $db->Execute("INSERT INTO " . TABLE_ORDERS_PRODUCTS
                 . " (orders_id, products_id, products_model, products_name, products_price, final_price,"
                 . " products_tax, products_quantity, products_prid) VALUES ("
                 . $orderId . "," . (int)$it['products_id'] . ",'" . zen_db_input((string)$it['products_model']) . "','"
-                . zen_db_input((string)$it['products_name']) . "'," . (float)$it['unit_price'] . ","
-                . (float)$it['unit_price'] . ","
+                . zen_db_input((string)$it['products_name']) . "'," . $orderPrice . ","
+                . $orderPrice . ","
                 . (($t['tax_mode'] === 'auto' && !$t['tax_exempt']
                     && !$t['tax_override'] && self::itemTaxable($it))
                     ? $t['tax_rate'] : 0)
-                . "," . (float)$it['qty'] . ",'"
+                . "," . $orderQty . ",'"
                 . (int)$it['products_id'] . "')");
+            // Stock deduction, same rule as core checkout: only when
+            // STOCK_LIMITED is on; sold-out handling mirrors core.
+            if ((int)$it['products_id'] > 0
+                && (!defined('STOCK_LIMITED') || STOCK_LIMITED === 'true')) {
+                $stockRow = self::q("SELECT products_quantity FROM " . TABLE_PRODUCTS
+                    . " WHERE products_id = " . (int)$it['products_id'] . " LIMIT 1");
+                if (!$stockRow->EOF) {
+                    $stockLeft = (float)$stockRow->fields['products_quantity'] - $orderQty;
+                    $statusSql = ($stockLeft <= 0 && defined('SHOW_PRODUCTS_SOLD_OUT')
+                        && SHOW_PRODUCTS_SOLD_OUT == '0') ? ", products_status = 0" : '';
+                    $db->Execute("UPDATE " . TABLE_PRODUCTS
+                        . " SET products_quantity = " . $stockLeft
+                        . ", products_ordered = products_ordered + " . $orderQty
+                        . $statusSql
+                        . " WHERE products_id = " . (int)$it['products_id'] . " LIMIT 1");
+                }
+            }
         }
         $totals = [
             ['Sub-Total:', $t['subtotal'], 'ot_subtotal', 100],
@@ -3438,7 +5352,9 @@ class ZenxQuoteManager
                 . $orderId . ",'" . zen_db_input($title) . "','" . zen_db_input(self::money($value)) . "',"
                 . $value . ",'" . $class . "'," . $sort . ")");
         }
+        $barrierText = self::barrierText($quote, $items);
         $comment = 'Created from quote ' . $quote['quote_number'] . '. '
+            . ($barrierText !== '' ? $barrierText . ' ' : '')
             . (!empty($t['tax_exempt']) ? 'Tax exempt. ' : '')
             . 'Total ' . self::money($t['fee_applies'] ? $t['total_with_fee'] : $t['total'])
             . ($t['payment_method'] !== '' ? ' paying by ' . $t['payment_label'] : '')
@@ -3478,7 +5394,10 @@ class ZenxQuoteManager
                 ? ", including " . zen_db_input(self::qty((float)($_SESSION['zenx_quote_checkout']['fee_percent'] ?? 0)))
                     . "% service fee " . zen_db_input(self::money((float)($_SESSION['zenx_quote_checkout']['fee_due'] ?? 0)))
                 : '')
-            . ").')");
+            . ")."
+            . (!empty($_SESSION['zenx_quote_checkout']['barrier_text'])
+                ? " " . zen_db_input((string)$_SESSION['zenx_quote_checkout']['barrier_text']) : '')
+            . "')");
         unset($_SESSION['zenx_quote_checkout']);
         self::setStatus($quoteId, 'converted', 'Converted to order #' . $orderId . ' through checkout.', 0, false);
         self::emailAdmin(self::getQuote($quoteId), 'converted');

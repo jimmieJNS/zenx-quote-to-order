@@ -10,6 +10,9 @@
  * freight or Freightquote, per Elite's Rate Source switch).
  * Quote only — nothing is booked and no label is bought.
  */
+if (!defined('IS_ADMIN_FLAG')) {
+    die('Illegal Access');
+}
 class ZenxQuoteEliteRater extends zenxeliteshipper
 {
     /** Elite freight rating (protected in Elite; exposed for quotes). */

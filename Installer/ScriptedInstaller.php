@@ -1,8 +1,11 @@
 <?php
+if (!defined('IS_ADMIN_FLAG')) {
+    die('Illegal Access');
+}
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
 /**
- * zenX Quote-to-Order & Pay Link installer (v1.2.13).
+ * zenX Quote-to-Order & Pay Link installer (v1.2.28).
  * Creates quote tables, Configuration > zenX Quote-to-Order settings,
  * the Customers > zenX Quotes admin page, and enables the quote
  * order-total adjustment and session-guarded quote shipping
@@ -13,6 +16,69 @@ use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
  */
 class ScriptedInstaller extends ScriptedInstallBase
 {
+
+    /** ScriptedInstallHelpers (addConfigurationKey/deleteConfigurationKeys/
+     *  addConfigurationGroup) arrived in Zen Cart 2.0.1; on 2.0.0 do the
+     *  same work directly. addConfigurationGroup also changed signature:
+     *  2.0.1 takes (string $title, array $properties), 2.1+ takes
+     *  (array $properties). */
+    private function zenxAddConfigurationKey(string $key, array $properties): void
+    {
+        if (method_exists($this, 'addConfigurationKey')) {
+            $this->addConfigurationKey($key, $properties);
+            return;
+        }
+        global $db;
+        $exists = $db->Execute("SELECT configuration_id FROM " . TABLE_CONFIGURATION
+            . " WHERE configuration_key = '" . $db->prepare_input($key) . "' LIMIT 1");
+        if (!$exists->EOF) return;
+        $data = ['configuration_key' => $key, 'date_added' => 'now()'];
+        foreach (['configuration_title', 'configuration_value', 'configuration_description',
+                  'configuration_group_id', 'sort_order', 'use_function', 'set_function',
+                  'val_function'] as $field) {
+            if (isset($properties[$field])) $data[$field] = $properties[$field];
+        }
+        zen_db_perform(TABLE_CONFIGURATION, $data);
+    }
+
+    private function zenxAddConfigurationGroup(array $properties): int
+    {
+        global $db;
+        $title = (string)($properties['configuration_group_title'] ?? '');
+        if ($title !== '') {
+            $existing = $db->Execute("SELECT configuration_group_id FROM " . TABLE_CONFIGURATION_GROUP
+                . " WHERE configuration_group_title = '" . $db->prepare_input($title) . "'"
+                . " ORDER BY configuration_group_id LIMIT 1");
+            if (!$existing->EOF) return (int)$existing->fields['configuration_group_id'];
+        }
+        if (method_exists($this, 'addConfigurationGroup')) {
+            $param = (new ReflectionMethod($this, 'addConfigurationGroup'))->getParameters()[0] ?? null;
+            $type = $param !== null ? $param->getType() : null;
+            if ($type instanceof ReflectionNamedType && $type->getName() === 'string') {
+                // Zen Cart 2.0.1 signature. Its implementation runs a
+                // broken UPDATE (double WHERE) when sort_order is empty,
+                // which is a fatal DB error, so always supply one.
+                if (empty($properties['sort_order'])) {
+                    $max = $db->Execute("SELECT COALESCE(MAX(configuration_group_id), 0) AS m FROM " . TABLE_CONFIGURATION_GROUP);
+                    $properties['sort_order'] = (int)$max->fields['m'] + 1;
+                }
+                return (int)$this->addConfigurationGroup($title, $properties);
+            }
+            return (int)$this->addConfigurationGroup($properties);
+        }
+        $data = [];
+        foreach (['configuration_group_title', 'configuration_group_description',
+                  'sort_order', 'visible'] as $field) {
+            if (isset($properties[$field])) $data[$field] = $properties[$field];
+        }
+        zen_db_perform(TABLE_CONFIGURATION_GROUP, $data);
+        $groupId = (int)$db->insert_ID();
+        if (empty($properties['sort_order']) && $groupId > 0) {
+            $db->Execute("UPDATE " . TABLE_CONFIGURATION_GROUP . " SET sort_order = " . $groupId
+                . " WHERE configuration_group_id = " . $groupId);
+        }
+        return $groupId;
+    }
     private function createTables(): void
     {
         global $db;
@@ -62,6 +128,12 @@ class ScriptedInstaller extends ScriptedInstallBase
             fulfillment_location varchar(255) NOT NULL DEFAULT '',
             fulfillment_note varchar(255) NOT NULL DEFAULT '',
             fulfillment_meta mediumtext,
+            barrier_choice varchar(32) NOT NULL DEFAULT '',
+            barrier_subfloor varchar(16) NOT NULL DEFAULT '',
+            barrier_install_state varchar(2) NOT NULL DEFAULT '',
+            barrier_ack_at datetime DEFAULT NULL,
+            barrier_ack_by varchar(16) NOT NULL DEFAULT '',
+            barrier_meta mediumtext,
             PRIMARY KEY (quote_id),
             UNIQUE KEY idx_quote_number (quote_number),
             KEY idx_customer (customers_id), KEY idx_status (status), KEY idx_expiry (expiry_date)
@@ -150,6 +222,15 @@ class ScriptedInstaller extends ScriptedInstallBase
             'reminder_mode' => "varchar(16) NOT NULL DEFAULT ''",
             'reminder_last_sent' => "datetime DEFAULT NULL",
             'reminder_count' => "int(11) NOT NULL DEFAULT 0",
+            // v1.2.19 vapor barrier / Visqueen choice. Existing
+            // quotes start with no choice recorded; the customer
+            // page offers it dynamically on sent/viewed quotes.
+            'barrier_choice' => "varchar(32) NOT NULL DEFAULT ''",
+            'barrier_subfloor' => "varchar(16) NOT NULL DEFAULT ''",
+            'barrier_install_state' => "varchar(2) NOT NULL DEFAULT ''",
+            'barrier_ack_at' => "datetime DEFAULT NULL",
+            'barrier_ack_by' => "varchar(16) NOT NULL DEFAULT ''",
+            'barrier_meta' => "mediumtext",
         ];
         foreach ($qadd as $col => $def) {
             if (!in_array($col, $qcols, true)) {
@@ -254,7 +335,7 @@ class ScriptedInstaller extends ScriptedInstallBase
 
     private function installSettings(): void
     {
-        $groupId = $this->addConfigurationGroup([
+        $groupId = $this->zenxAddConfigurationGroup([
             'configuration_group_title' => 'zenX Quote-to-Order',
             'configuration_group_description' => 'Request-a-quote, quote inbox, pay link and conversion settings',
             'visible' => 1,
@@ -297,6 +378,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             'ZENX_QUOTE_QUESTIONNAIRE_LABEL_INSTALL' => ['Question Label: Installation', '', 'Blank = default.', null],
             'ZENX_QUOTE_QUESTIONNAIRE_LABEL_STAIRS' => ['Question Label: Stairs', '', 'Blank = default.', null],
             'ZENX_QUOTE_QUESTIONNAIRE_LABEL_TRANSITIONS' => ['Question Label: Transitions', '', 'Blank = default.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_ADDONS' => ['Question Label: Product Add-ons', '', 'Heading for the product add-on questions. Blank = default.', null],
             'ZENX_QUOTE_QUESTIONNAIRE_LABEL_LOCATION' => ['Question Label: Town / City', '', 'Blank = default.', null],
             'ZENX_QUOTE_QUESTIONNAIRE_LABEL_PHOTO' => ['Question Label: Photo', '', 'Blank = default.', null],
             'ZENX_QUOTE_QUESTIONNAIRE_LABEL_NOTES' => ['Question Label: Notes', '', 'Blank = default.', null],
@@ -305,23 +387,29 @@ class ScriptedInstaller extends ScriptedInstallBase
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_INSTALL' => ['Ask: Installation vs Materials Only', 'false', 'Ask whether to quote installation, materials only, or not sure.', $bool],
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_STAIRS' => ['Ask: Stairs', 'false', 'Ask whether there are stairs, and how many steps.', $bool],
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_TRANSITIONS' => ['Ask: Transitions / Moldings', 'false', 'Ask whether transitions / moldings are needed.', $bool],
-            'ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT' => ['Ask: How Do You Want to Get It?', 'true', 'Ask pickup at store, delivery to job site, ship it (freight), or not sure yet — for installation and materials-only alike, nothing preselected. With Ask: Town / ZIP also on, delivery/ship require the delivery town + ZIP, pickup asks only an optional town (no ZIP), and not sure makes town/ZIP optional.', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_ADDONS' => ['Ask: Product Add-ons', 'false', 'Seed the built-in product add-ons question into a form that has not been saved yet (and the Flooring preset). The questions themselves come from Product Add-on Questions below; blank rules ask nothing. Saved forms: add the Built-in: product add-ons question in the Form builder.', $bool],
+            'ZENX_QUOTE_ADDON_QUESTIONS' => ['Product Add-on Questions', '', 'One add-on question per line: category IDs | question label | summary label | excluded category names. Category IDs are trees matched on the product master-category path; excluded names prune a branch (e.g. Glue Down). Examples: 17 | Do you need thinset quoted? | Thinset — and — 17 | Do you need grout quoted? | Grout — and — 12 | Do you need carpet pad quoted? | Carpet pad — and — 16 | Do you need hardwood glue quoted? | Hardwood glue. Each matching add-on is asked Yes / No / Not sure in the popup (when the form contains the Built-in: product add-ons question) and the answer is stored on the quote for staff to price. Blank (default) asks nothing.', null],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT' => ['Ask: How Do You Want to Get It?', 'true', 'Ask pickup at store, delivery to job site (when offered, below), ship it (freight), or not sure yet — for installation and materials-only alike, nothing preselected. With Ask: Town / ZIP also on, delivery/ship require the delivery town + ZIP, pickup asks only an optional town (no ZIP), and not sure makes town/ZIP optional.', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_OFFERED' => ['Offer Delivery to Job Site Choice', 'true', 'Show the delivery-to-job-site choice in the popup fulfillment question. Turn off if you always ship freight: the choice leaves the popup (saved forms included, no form edit needed), a delivery answer posted anyway is stored as Ship it (freight), and older quotes read as freight instead of delivery. Staff-side admin fulfillment types (Local delivery / Installation job site) are unaffected.', $bool],
             'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_LABEL' => ['Fulfillment Question Label', 'How do you want to get it?', 'Popup heading for the fulfillment question. Blank = default.', null],
             'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_PICKUP_LABEL' => ['Fulfillment Pickup Label', 'Pickup at store', 'Popup label for the pickup choice. Blank = default.', null],
             'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_LABEL' => ['Fulfillment Delivery Label', 'Delivery to job site', 'Popup label for the delivery choice. Blank = default.', null],
             'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_SHIP_LABEL' => ['Fulfillment Ship Label', 'Ship it (freight)', 'Popup label for the ship-it choice. Blank = default.', null],
             'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_NOT_SURE_LABEL' => ['Fulfillment Not Sure Label', 'Not sure yet', 'Popup label for the not-sure choice. Blank = default.', null],
-            'ZENX_QUOTE_QUESTIONNAIRE_ASK_LOCATION' => ['Ask: Town / ZIP', 'true', 'Ask for the project town/city and ZIP code. With the fulfillment question on, this pair becomes the delivery town/ZIP (required for delivery/ship, optional town only for pickup).', $bool],
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_LOCATION' => ['Ask: Delivery Address', 'true', 'Ask for the project address. With Require Full Delivery Address on, street, town/city, state and ZIP are all required on every request. Otherwise, with the fulfillment question on, town/ZIP become the delivery town/ZIP (required for delivery/ship, optional town only for pickup).', $bool],
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_PHOTO' => ['Ask: Project Photo (Camera / Upload)', 'true', 'Allow an optional project photo: customers can snap one with their phone camera or upload a picture (images only, re-encoded, stored under images/zenx_quote_photos with script execution denied).', $bool],
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_NOTES' => ['Ask: Notes', 'true', 'Show the optional notes box on the popup.', $bool],
             'ZENX_QUOTE_QUESTIONNAIRE_PHOTO_MAX_MB' => ['Project Photo Max Size (MB)', '5', 'Largest project photo accepted (camera snap or upload).', null],
             'ZENX_QUOTE_QUESTIONNAIRE_MIN_SECONDS' => ['Popup Spam Minimum Fill Seconds', '3', 'Popup submissions faster than this many seconds after the product page loaded are rejected (with the honeypot field, this stops most bots without a captcha). 0 = off.', null],
             'ZENX_QUOTE_ALLOW_GUEST' => ['Allow Guest Requests', 'true', 'Let guests request a quote with name + email (no account needed).', $bool],
             'ZENX_QUOTE_REQUIRE_PHONE' => ['Require Phone Number', 'false', 'Require a phone number on quote requests.', $bool],
+            'ZENX_QUOTE_REQUIRE_FULL_NAME' => ['Require Full Name', 'false', 'Require first and last name on customer quote requests (popup and full form). Staff-created quotes in admin are exempt. Guests can still request a quote when Allow Guest Requests is on — logging in only pre-fills details.', $bool],
+            'ZENX_QUOTE_REQUIRE_DELIVERY_ADDRESS' => ['Require Full Delivery Address', 'false', 'Require the full delivery/job address (street, town/city, state and ZIP) on every customer quote request, pickup included, so delivery and freight can be quoted without a follow-up email. The popup location question collects it (a separate street-address question is then hidden to avoid asking twice) and the full form gains address fields. Staff-created quotes in admin are exempt.', $bool],
             'ZENX_QUOTE_DEFAULT_EXPIRY_DAYS' => ['Default Quote Validity (days)', '14', 'Days a sent quote stays valid. 0 = no expiry.', null],
             'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT' => ['Default Deposit %', '0', 'Deposit due on acceptance when the customer is not sure about installation or did not answer, as a percent of the total. Staff can select a different % per quote. 0 or 100 = full amount due.', null],
             'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT' => ['Installation Deposit %', '50', 'When installation is included, this percent is due now and the balance is due on completion.', null],
             'ZENX_QUOTE_MATERIALS_ONLY_FULL_PAY' => ['Materials Only Paid in Full', 'true', 'When the customer chooses materials only (pickup, delivery or ship, no installation), the full total is due up front instead of a deposit. Staff can override per quote.', $bool],
+            'ZENX_QUOTE_INSTALL_SERVICE_AREA' => ['Installation Service Area', '', 'Comma list of ZIP codes, ZIP prefixes ending in * (e.g. 346*), and/or town names where you offer installation. When the quote job town/ZIP is outside this area, the popup removes the installation choice with a materials-only note, the request is stored as materials only, no installation line shows on the quote, and a delivery choice is stored as freight. A ZIP decides on its own; with no ZIP the town is matched. Blank (default) = installation offered everywhere. Needs the town/ZIP question on the form.', null],
             'ZENX_QUOTE_TAX_MODE' => ['Quote Tax Mode', 'manual', 'manual (default) = staff type the Tax amount on each quote, as before. auto = the Tax box prefills and recalculates live at the Quote Tax Rate % below on new/draft quotes; typing in the Tax box overrides it (Recalculate returns to auto), and the Tax Exempt button zeroes it. Sent/accepted quotes are never auto-recalculated. Fresh installs start manual so nothing changes until the shop sets a rate and switches to auto.', "zen_cfg_select_option(['manual', 'auto'], "],
             'ZENX_QUOTE_TAX_RATE_PERCENT' => ['Quote Tax Rate %', '0', 'Auto-tax rate, e.g. 7 for 7%. Taxable base = taxable lines subtotal minus discount. Labor/installation lines are excluded by unticking their Taxable box on the quote (a new line named like labor starts unticked). Set this to your local rate; 0 = auto tax is always $0.', null],
             'ZENX_QUOTE_TAX_ON_SHIPPING' => ['Tax On Shipping', 'false', 'Add the shipping/delivery amount to the auto-tax base. Leave No unless your checkout taxes shipping (shipping module tax class set) — match checkout so quote tax and order tax agree.', $bool],
@@ -339,6 +427,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             'ZENX_QUOTE_REMINDER_DIGEST_LAST' => ['Digest Last Sent (internal)', '', 'Internal: date the follow-up digest last sent. Do not edit.', null],
             'ZENX_QUOTE_TERMS' => ['Quote Terms', '', 'Terms shown on the quote page, PDF and quote email (optional).', null],
             'ZENX_QUOTE_EMAIL_CUSTOMER' => ['Email Customer on Updates', 'true', 'Email the customer when a quote is received, sent, reminded and converted.', $bool],
+            'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => ['Attach Payment Forms to Quote Email', 'true', 'Attach the quote-specific Check Authorization and Credit Card Authorization forms to the sent quote email, and spell out the three payment choices before the pay link: check (no service fee, form attached), Zelle (no service fee), then card/PayPal online including the service fee. Turn off to send the pay link without the forms (staff can still send a form from quote detail).', $bool],
             'ZENX_QUOTE_EMAIL_ADMIN' => ['Email Admin on Quote Activity', 'true', 'Email the store on new requests, acceptances, declines and questions.', $bool],
             'ZENX_QUOTE_ADMIN_EMAIL' => ['Admin Notification Email', '', 'Where quote notices go. Blank = store owner email.', null],
             'ZENX_QUOTE_AREA_ENABLED' => ['Area (Square Foot) Quoting', 'false', 'For products under the area categories below, ask square feet to cover instead of qty and convert to whole cartons using coverage.', $bool],
@@ -347,8 +436,18 @@ class ScriptedInstaller extends ScriptedInstallBase
             'ZENX_QUOTE_AREA_PRICE_BASIS' => ['Area Catalog Price Basis', 'per_sqft', 'per_sqft = catalog price is per square foot (carton price = price x coverage); per_carton = catalog price is already per carton.', "zen_cfg_select_option(['per_sqft', 'per_carton'], "],
             'ZENX_QUOTE_FULFILLMENT_TYPES' => ['Admin Fulfillment Types', '', 'Which fulfillment types staff can pick on a quote, and their labels, as key|Label pairs separated by commas. Keys: pickup, local_delivery, ship_parcel, ship_freight, vendor_pickup, job_site. Blank = all six with default labels (Pickup at store, Local delivery, Ship parcel, Ship freight, Vendor pickup, Installation job site). Omit a key to hide that type.', null],
             'ZENX_QUOTE_RATING_ENABLED' => ['Live Parcel/Freight Rating Panel', 'true', 'On a quote set to Ship parcel or Ship freight, show a Get rates panel in admin that rates the quote lines through zenX Elite Shipper (its ShipStation or direct carrier/freight accounts) right there. Quote only, nothing is booked; picking a rate fills the shipping amount and carrier/service, and the amount stays editable by hand. Without Elite Shipper installed the panel explains that and manual pricing is unaffected.', $bool],
-            'ZENX_QUOTE_RATING_DEFAULT_STATE' => ['Rating Destination State Default', '', 'Two-letter state prefilled in the rating panel destination (the customer popup asks town/ZIP only). Blank = staff type it each time.', null],
+            'ZENX_QUOTE_RATING_DEFAULT_STATE' => ['Shop Tax / Home State', '', 'Your shop state for the per-quote Tax choice: Auto charges tax only when the destination is in this state and exempts out-of-state destinations. The destination state itself comes from the customer ZIP/address picker, never from this setting. Blank = Auto cannot decide tax.', null],
             'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS' => ['Vendor Pickup Locations', '', 'One vendor pickup location per line, offered as suggestions on vendor-pickup quotes (staff can always type a different one). Blank = no suggestions.', null],
+            'ZENX_QUOTE_BARRIER_ENABLED' => ['Vapor Barrier Choice', 'false', 'Offer a vapor barrier (e.g. 6-mil poly / Visqueen) choice on quotes containing click-lock flooring: the customer adds the calculated rolls, says they already have a barrier, opts out with an acknowledgment, or records a wood/other subfloor, before accepting. This is a manufacturer/warranty instruction for flooring over concrete, not a building-code claim. Off by default; set the product and trigger categories below, then turn on.', $bool],
+            'ZENX_QUOTE_BARRIER_LABEL' => ['Vapor Barrier Label', 'Vapor barrier', 'What the choice is called on the quote page, email and PDF, e.g. Visqueen (6-mil vapor barrier).', null],
+            'ZENX_QUOTE_BARRIER_PRODUCT_ID' => ['Vapor Barrier Product ID', '', 'Catalog product added when the customer chooses Add. Blank = use the model below.', null],
+            'ZENX_QUOTE_BARRIER_PRODUCT_MODEL' => ['Vapor Barrier Product Model', '', 'Catalog model of the barrier product (used when no product ID is set). Price always comes from the catalog at add time.', null],
+            'ZENX_QUOTE_BARRIER_COVERAGE_SQFT' => ['Vapor Barrier Coverage (sq ft/roll)', '', 'Square feet one roll covers; rolls needed = quote flooring sq ft / coverage, rounded up. Blank = read it from the product name/description.', null],
+            'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES' => ['Vapor Barrier Trigger Category IDs', '', 'Comma list of category trees whose products need the choice (e.g. residential luxury vinyl plank and laminate). A product counts by its master category; blank = feature never triggers.', null],
+            'ZENX_QUOTE_BARRIER_EXCLUDE_CATEGORY_NAMES' => ['Vapor Barrier Excluded Category Names', '', 'Comma list of words; trigger subcategories whose name contains one are pruned (e.g. Moldings,Glue Down) so moldings/glue-down lines never trigger the choice.', null],
+            'ZENX_QUOTE_BARRIER_PRODUCT_IDS' => ['Products That Count as a Barrier (IDs)', '', 'Comma list of product IDs that already satisfy the choice when on a quote (every barrier you sell). The configured Add product always counts.', null],
+            'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES' => ['High-Moisture Install States', '', 'Comma list of state codes (e.g. FL) where the wording recommends the barrier more strongly. Wording only — the choice itself keys on concrete subfloor in every state.', null],
+            'ZENX_QUOTE_BARRIER_REQUIRE_CHOICE' => ['Require Barrier Choice Before Accept', 'true', 'Block accept/pay and convert-to-order until the customer adds the barrier, says they already have one, opts out with an acknowledgment, or records a wood/other subfloor.', $bool],
         ];
         // Upgrade: widen the placement choices on existing installs
         // without touching the shop's chosen value.
@@ -370,6 +469,12 @@ class ScriptedInstaller extends ScriptedInstallBase
                 . " configuration_description = 'Comma list of days before expiry to email the customer a friendly reminder, e.g. 3,1 = three days before and the day before. Each threshold sends once per quote; resending/revising re-arms the schedule. Blank or 0 = no threshold reminders.'"
                 . " WHERE configuration_key = 'ZENX_QUOTE_REMINDER_DAYS'");
         }
+        // v1.2.15: rating-default-state is now the shop tax/home
+        // state (destination state comes from the customer ZIP).
+        $db->Execute("UPDATE " . $p . "configuration SET"
+            . " configuration_title = 'Shop Tax / Home State',"
+            . " configuration_description = 'Your shop state for the per-quote Tax choice: Auto charges tax only when the destination is in this state and exempts out-of-state destinations. The destination state itself comes from the customer ZIP/address picker, never from this setting. Blank = Auto cannot decide tax.'"
+            . " WHERE configuration_key = 'ZENX_QUOTE_RATING_DEFAULT_STATE'");
         $sort = 1;
         foreach ($settings as $key => [$title, $default, $description, $setFunction]) {
             $properties = [
@@ -380,7 +485,7 @@ class ScriptedInstaller extends ScriptedInstallBase
                 'sort_order' => $sort++,
             ];
             if ($setFunction !== null) $properties['set_function'] = $setFunction;
-            $this->addConfigurationKey($key, $properties);
+            $this->zenxAddConfigurationKey($key, $properties);
         }
     }
 

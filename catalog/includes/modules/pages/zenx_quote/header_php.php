@@ -4,7 +4,28 @@
  * Views: home (request form + my quotes), view/print/PDF by token.
  * Actions: request, accept, decline, question.
  */
+if (!defined('IS_ADMIN_FLAG')) {
+    die('Illegal Access');
+}
 require_once dirname(__DIR__, 3) . '/classes/ZenxQuoteManager.php';
+
+// Drop arrays where a single value is expected, and arrays nested
+// inside the line / choice lists, so odd input cannot raise warnings.
+foreach ([&$_GET, &$_POST] as &$zqInput) {
+    foreach (['zenx_action', 'action', 'term', 'quote', 'token', 'products_id', 'print', 'pdf', 'area_sqft',
+        'waste_percent', 'from_cart', 'barrier_notice', 'zenx_hp_field', 'zenx_form_token', 'customer_name',
+        'customer_email', 'customer_phone', 'customer_company', 'needed_by', 'fulfillment', 'notes',
+        'quote_source', 'delivery_street', 'delivery_city', 'delivery_state', 'delivery_zip', 'payment_method',
+        'barrier_choice', 'barrier_subfloor', 'barrier_install_state', 'decline_reason', 'question', 'stairs',
+        'stair_count', 'transitions', 'transition_other', 'transition_notes', 'product_addons_details',
+        'room_length_ft', 'room_width_ft'] as $zqKey) {
+        if (isset($zqInput[$zqKey]) && !is_scalar($zqInput[$zqKey])) unset($zqInput[$zqKey]);
+    }
+    foreach ($zqInput as $zqKey => $zqValue) {
+        if (is_array($zqValue)) $zqInput[$zqKey] = array_filter($zqValue, 'is_scalar');
+    }
+}
+unset($zqInput, $zqKey, $zqValue);
 
 // Product-search autocomplete for quote item rows (JSON, active
 // products only; name/model/manufacturer + area context).
@@ -78,6 +99,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['zenx_action'] ?? '') === '
     $phone = substr(trim((string)($_POST['customer_phone'] ?? '')), 0, 64);
     if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $fail('Please enter your name and a valid email address.');
+    }
+    if (ZenxQuoteManager::requireFullName() && !ZenxQuoteManager::isFullName($name)) {
+        $fail('Please enter your full name (first and last name).');
     }
     if (ZenxQuoteManager::cfg('REQUIRE_PHONE', 'false') === 'true' && $phone === '') {
         $fail('Please enter a phone number so we can reach you about this quote.');
@@ -160,6 +184,7 @@ $zenxQuoteContact = [
     'email' => (string)($_SESSION['customer_email_address'] ?? ''),
     'phone' => '',
     'company' => '',
+    'street' => '', 'city' => '', 'state' => '', 'zip' => '',
 ];
 if ($customerId > 0) {
     foreach (ZenxQuoteManager::customerPrefill($customerId) as $key => $value) {
@@ -169,7 +194,9 @@ if ($customerId > 0) {
 // On a failed submit, keep exactly what the customer typed.
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'request') {
     foreach (['name' => 'customer_name', 'email' => 'customer_email',
-              'phone' => 'customer_phone', 'company' => 'customer_company'] as $key => $field) {
+              'phone' => 'customer_phone', 'company' => 'customer_company',
+              'street' => 'delivery_street', 'city' => 'delivery_city',
+              'state' => 'delivery_state', 'zip' => 'delivery_zip'] as $key => $field) {
         if (isset($_POST[$field])) $zenxQuoteContact[$key] = (string)$_POST[$field];
     }
 }
@@ -218,6 +245,10 @@ if (!empty($_GET['products_id'])) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'request') {
     if ($customerId <= 0 && ZenxQuoteManager::cfg('ALLOW_GUEST', 'true') !== 'true') {
         $zenxQuoteError = 'Please log in or create an account to request a quote.';
+    } elseif (count($zqRecent = array_filter(
+            is_array($_SESSION['zenx_quote_form_submits'] ?? null) ? $_SESSION['zenx_quote_form_submits'] : [],
+            static fn($t) => time() - (int)$t < 3600)) >= 5) {
+        $zenxQuoteError = 'You have sent several quote requests already. Please call or email us and we will help right away.';
     } else {
         $lines = [];
         $names = is_array($_POST['line_name'] ?? null) ? $_POST['line_name'] : [];
@@ -233,6 +264,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'reque
                 'note' => (string)($_POST['line_note'][$i] ?? ''),
             ];
         }
+        $deliveryAddress = [
+            'street' => substr(trim((string)($_POST['delivery_street'] ?? '')), 0, 128),
+            'city' => substr(trim((string)($_POST['delivery_city'] ?? '')), 0, 80),
+            'state' => substr(trim((string)($_POST['delivery_state'] ?? '')), 0, 32),
+            'zip' => substr(trim((string)($_POST['delivery_zip'] ?? '')), 0, 12),
+        ];
+        $questionnaire = ['source' => (($_POST['quote_source'] ?? '') === 'cart' ? 'cart' : 'form')];
+        $fullAddress = ZenxQuoteManager::formatDeliveryAddress($deliveryAddress);
+        if ($fullAddress !== '') {
+            $questionnaire['_answers'] = [[
+                'id' => 'location', 'key' => 'location', 'type' => 'location',
+                'label' => 'Delivery address', 'summary_label' => 'Delivery address',
+                'value' => ['delivery_street' => $deliveryAddress['street'],
+                    'town' => $deliveryAddress['city'],
+                    'state' => $deliveryAddress['state'],
+                    'zip' => $deliveryAddress['zip']],
+                'display' => $fullAddress,
+                'lines' => ['Delivery address: ' . $fullAddress],
+            ]];
+        }
         [$quote, $err] = ZenxQuoteManager::createRequest([
             'name' => (string)($_POST['customer_name'] ?? ''),
             'email' => (string)($_POST['customer_email'] ?? ''),
@@ -242,9 +293,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'reque
             'fulfillment' => (string)($_POST['fulfillment'] ?? 'either'),
             'notes' => (string)($_POST['notes'] ?? ''),
             'customers_id' => $customerId,
-            'questionnaire' => ['source' => (($_POST['quote_source'] ?? '') === 'cart' ? 'cart' : 'form')],
+            'delivery_address' => $deliveryAddress,
+            'questionnaire' => $questionnaire,
         ], $lines);
         if ($quote) {
+            $_SESSION['zenx_quote_form_submits'] = array_merge(array_values($zqRecent), [time()]);
             zen_redirect(ZenxQuoteManager::viewUrl($quote, '&requested=1'));
         }
         $zenxQuoteError = $err;
@@ -286,6 +339,19 @@ if (!empty($_GET['quote'])) {
                 } else {
                     zen_redirect(ZenxQuoteManager::viewUrl(ZenxQuoteManager::getQuote((int)$zenxQuote['quote_id']), '&converted=1'));
                 }
+            } elseif ($action === 'barrier') {
+                [$barrierQuote, $barrierErr, $barrierNotice] = ZenxQuoteManager::applyBarrierChoice(
+                    (int)$zenxQuote['quote_id'],
+                    (string)($_POST['barrier_choice'] ?? ''),
+                    (string)($_POST['barrier_subfloor'] ?? ''),
+                    (string)($_POST['barrier_install_state'] ?? ''),
+                    !empty($_POST['barrier_ack']), 'customer', 0);
+                if ($barrierErr !== '') {
+                    $zenxQuoteError = $barrierErr;
+                } else {
+                    zen_redirect(ZenxQuoteManager::viewUrl($barrierQuote,
+                        '&barrier=1&barrier_notice=' . urlencode($barrierNotice)));
+                }
             } elseif ($action === 'decline') {
                 if (in_array($zenxQuote['status'], ['sent', 'viewed', 'new', 'draft'], true)) {
                     $reason = substr(trim((string)($_POST['decline_reason'] ?? '')), 0, 1000);
@@ -326,6 +392,7 @@ if (!empty($_GET['quote'])) {
         if (!empty($_GET['declined'])) $zenxQuoteNotice = 'Quote declined. Thank you for letting us know.';
         if (!empty($_GET['asked'])) $zenxQuoteNotice = 'Your question was sent. We will reply by email.';
         if (!empty($_GET['converted'])) $zenxQuoteNotice = 'Your quote was converted to an order. See the order number below.';
+        if (!empty($_GET['barrier'])) $zenxQuoteNotice = substr(trim((string)($_GET['barrier_notice'] ?? 'Vapor barrier choice recorded.')), 0, 500);
         $breadcrumb->add('Quotes', zen_href_link('zenx_quote'));
         $breadcrumb->add((string)$zenxQuote['quote_number']);
     } else {

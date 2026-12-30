@@ -8,6 +8,9 @@
  * all other shipping quotes with this sole method, so no carrier or
  * contact-only method can appear for an accepted quote.
  */
+if (!defined('IS_ADMIN_FLAG')) {
+    die('Illegal Access');
+}
 class zenxquote extends base
 {
     public $code = 'zenxquote';

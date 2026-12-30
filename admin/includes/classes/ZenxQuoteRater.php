@@ -14,6 +14,9 @@
  * Without Elite the panel explains that and manual pricing is
  * unaffected.
  */
+if (!defined('IS_ADMIN_FLAG')) {
+    die('Illegal Access');
+}
 class ZenxQuoteRater
 {
     private static $productColumns = null;
@@ -23,6 +26,144 @@ class ZenxQuoteRater
     public static function ratingEnabled(): bool
     {
         return ZenxQuoteManager::cfg('RATING_ENABLED', 'true') === 'true';
+    }
+
+    /** US states/territories for the destination/origin pickers. */
+    public static function usStates(): array
+    {
+        return ['AL'=>'Alabama','AK'=>'Alaska','AZ'=>'Arizona','AR'=>'Arkansas',
+        'CA'=>'California','CO'=>'Colorado','CT'=>'Connecticut','DE'=>'Delaware',
+        'DC'=>'District of Columbia','FL'=>'Florida','GA'=>'Georgia','HI'=>'Hawaii',
+        'ID'=>'Idaho','IL'=>'Illinois','IN'=>'Indiana','IA'=>'Iowa','KS'=>'Kansas',
+        'KY'=>'Kentucky','LA'=>'Louisiana','ME'=>'Maine','MD'=>'Maryland',
+        'MA'=>'Massachusetts','MI'=>'Michigan','MN'=>'Minnesota','MS'=>'Mississippi',
+        'MO'=>'Missouri','MT'=>'Montana','NE'=>'Nebraska','NV'=>'Nevada',
+        'NH'=>'New Hampshire','NJ'=>'New Jersey','NM'=>'New Mexico','NY'=>'New York',
+        'NC'=>'North Carolina','ND'=>'North Dakota','OH'=>'Ohio','OK'=>'Oklahoma',
+        'OR'=>'Oregon','PA'=>'Pennsylvania','RI'=>'Rhode Island','SC'=>'South Carolina',
+        'SD'=>'South Dakota','TN'=>'Tennessee','TX'=>'Texas','UT'=>'Utah',
+        'VT'=>'Vermont','VA'=>'Virginia','WA'=>'Washington','WV'=>'West Virginia',
+        'WI'=>'Wisconsin','WY'=>'Wyoming','PR'=>'Puerto Rico','VI'=>'U.S. Virgin Islands',
+        'GU'=>'Guam','AS'=>'American Samoa','MP'=>'Northern Mariana Islands'];
+    }
+
+    /** State a US ZIP belongs to ('' when not a known US ZIP). */
+    public static function stateForZip(string $zip): string
+    {
+        $zip = trim($zip);
+        if (!preg_match('/^(\d{3})\d{2}(?:-\d{4})?$/', $zip, $m)) return '';
+        $p = (int)$m[1];
+        $ranges = [[6,9,'PR'],[10,27,'MA'],[28,29,'RI'],[30,38,'NH'],[39,49,'ME'],
+        [50,59,'VT'],[60,69,'CT'],[70,89,'NJ'],[100,149,'NY'],[150,196,'PA'],
+        [197,199,'DE'],[200,205,'DC'],[206,219,'MD'],[220,246,'VA'],[247,268,'WV'],
+        [270,289,'NC'],[290,299,'SC'],[300,319,'GA'],[320,349,'FL'],[350,369,'AL'],
+        [370,385,'TN'],[386,397,'MS'],[398,399,'GA'],[400,427,'KY'],[430,458,'OH'],
+        [460,479,'IN'],[480,499,'MI'],[500,528,'IA'],[530,549,'WI'],[550,567,'MN'],
+        [570,577,'SD'],[580,588,'ND'],[590,599,'MT'],[600,629,'IL'],[630,658,'MO'],
+        [660,679,'KS'],[680,693,'NE'],[700,714,'LA'],[716,729,'AR'],[730,749,'OK'],
+        [750,799,'TX'],[800,816,'CO'],[820,831,'WY'],[832,838,'ID'],[840,847,'UT'],
+        [850,865,'AZ'],[870,884,'NM'],[885,885,'TX'],[889,898,'NV'],[900,961,'CA'],
+        [967,968,'HI'],[970,979,'OR'],[980,994,'WA'],[995,999,'AK']];
+        foreach ($ranges as [$lo,$hi,$st]) if ($p >= $lo && $p <= $hi) return $st;
+        return '';
+    }
+
+    /**
+     * Validate a town/state/ZIP trio. Returns '' or a staff-readable
+     * error. A ZIP/state mismatch (18951 + FL) is always an error:
+     * rating it would price freight to the wrong state.
+     */
+    public static function addressError(string $city, string $state, string $zip, string $what = 'Destination'): string
+    {
+        $state = strtoupper(trim($state)); $zip = trim($zip);
+        if (trim($city) === '') return $what . ' town is required.';
+        if ($state === '' || !isset(self::usStates()[$state])) {
+            return $what . ' state: choose a state from the list.';
+        }
+        if (!preg_match('/^\d{5}(?:-\d{4})?$/', $zip)) {
+            return $what . ' ZIP must be a 5-digit ZIP code.';
+        }
+        $zipState = self::stateForZip($zip);
+        if ($zipState !== '' && $zipState !== $state) {
+            return $what . ' ZIP ' . $zip . ' is in ' . $zipState . ', not '
+                . $state . ' — fix the state (or the ZIP) before rating/saving.';
+        }
+        return '';
+    }
+
+    /** Shop tax/home state (the old rating-default-state setting). */
+    public static function homeState(): string
+    {
+        $st = strtoupper(trim(ZenxQuoteManager::cfg('RATING_DEFAULT_STATE', '')));
+        return isset(self::usStates()[$st]) ? $st : '';
+    }
+
+    /**
+     * Tax choice resolution: auto = charge only when the destination
+     * is in the shop tax state, exempt out of state; charge/exempt
+     * are staff overrides. Returns [choice, exempt|null, note];
+     * exempt null = cannot tell (no destination/home state), keep
+     * the quote's current tax setting.
+     */
+    public static function taxChoice(array $meta, string $destState): array
+    {
+        $choice = (string)($meta['tax_choice'] ?? 'auto');
+        if (!in_array($choice, ['auto','charge','exempt'], true)) $choice = 'auto';
+        $home = self::homeState();
+        $destState = strtoupper(trim($destState));
+        if ($choice === 'exempt') return [$choice, true, 'Tax exempt (staff choice).'];
+        if ($choice === 'charge') return [$choice, false, 'Charge tax (staff choice).'];
+        if ($home !== '' && $destState !== '') {
+            return $destState === $home
+                ? [$choice, false, 'Auto: destination is in ' . $home . ' — charge tax.']
+                : [$choice, true, 'Auto: destination ' . $destState
+                    . ' is out of state (' . $home . ' tax) — tax exempt.'];
+        }
+        return [$choice, null, 'Auto: pick a destination state to decide tax'
+            . ($home === '' ? ' (set the shop tax state in Settings first)' : '') . '.'];
+    }
+
+    /** Customer account addresses for the address picker. */
+    public static function customerAddresses(array $quote): array
+    {
+        global $db;
+        $cid = (int)($quote['customers_id'] ?? 0);
+        if ($cid <= 0 || !isset($db)) return [];
+        $ab = defined('TABLE_ADDRESS_BOOK') ? TABLE_ADDRESS_BOOK
+            : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'address_book');
+        $zones = defined('TABLE_ZONES') ? TABLE_ZONES
+            : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'zones');
+        $out = [];
+        try {
+            $r = $db->Execute("SELECT ab.address_book_id, ab.entry_firstname,"
+                . " ab.entry_lastname, ab.entry_company, ab.entry_street_address,"
+                . " ab.entry_suburb, ab.entry_city, ab.entry_postcode, ab.entry_state,"
+                . " z.zone_code FROM " . $ab . " ab LEFT JOIN " . $zones
+                . " z ON z.zone_id = ab.entry_zone_id WHERE ab.customers_id = "
+                . $cid . " ORDER BY ab.address_book_id");
+            while (!$r->EOF) {
+                $f = $r->fields;
+                $state = strtoupper(trim((string)($f['zone_code'] ?? '')));
+                if ($state === '' && strlen(trim((string)$f['entry_state'])) === 2) {
+                    $state = strtoupper(trim((string)$f['entry_state']));
+                }
+                $zip = trim((string)$f['entry_postcode']);
+                if ($state === '') $state = self::stateForZip($zip);
+                $street = trim(trim((string)$f['entry_street_address'])
+                    . ' ' . trim((string)($f['entry_suburb'] ?? '')));
+                $label = trim(trim((string)$f['entry_firstname']) . ' '
+                    . trim((string)$f['entry_lastname']));
+                if (trim((string)$f['entry_company']) !== '') {
+                    $label .= ($label !== '' ? ' — ' : '') . trim((string)$f['entry_company']);
+                }
+                $out[] = ['id' => (int)$f['address_book_id'], 'label' => $label,
+                    'address' => $street, 'city' => trim((string)$f['entry_city']),
+                    'state' => $state, 'zip' => $zip];
+                $r->MoveNext();
+            }
+        } catch (Throwable $e) {
+        }
+        return $out;
     }
 
     /** Elite rater instance, or null when Elite is not usable here. */
@@ -151,9 +292,35 @@ class ZenxQuoteRater
         $row = [];
         if ($select !== [] && $productsId > 0) {
             try {
-                $r = $db->Execute("SELECT " . implode(',', $select) . " FROM "
-                    . TABLE_PRODUCTS . " WHERE products_id = " . $productsId . " LIMIT 1");
+                $manTable = defined('TABLE_MANUFACTURERS') ? TABLE_MANUFACTURERS
+                    : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'manufacturers');
+                $colsSql = implode(',', array_map(static fn($c) => 'p.' . $c, $select));
+                $r = $db->Execute("SELECT " . $colsSql
+                    . ", m.manufacturers_name FROM " . TABLE_PRODUCTS . " p"
+                    . " LEFT JOIN " . $manTable . " m"
+                    . " ON m.manufacturers_id = p.manufacturers_id"
+                    . " WHERE p.products_id = " . $productsId . " LIMIT 1");
                 if (!$r->EOF) $row = $r->fields;
+            } catch (Throwable $e) {
+            }
+        }
+        // Description carries any stated per-carton weight
+        // ("45 LB per CT"), which wins over weight x coverage.
+        $row['products_description'] = '';
+        if ($productsId > 0) {
+            try {
+                $descTable = defined('TABLE_PRODUCTS_DESCRIPTION')
+                    ? TABLE_PRODUCTS_DESCRIPTION
+                    : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'products_description');
+                $lang = isset($_SESSION['languages_id'])
+                    ? (int)$_SESSION['languages_id'] : 1;
+                $rd = $db->Execute("SELECT products_description FROM "
+                    . $descTable . " WHERE products_id = " . $productsId
+                    . " AND language_id = " . $lang . " LIMIT 1");
+                if (!$rd->EOF) {
+                    $row['products_description'] =
+                        (string)($rd->fields['products_description'] ?? '');
+                }
             } catch (Throwable $e) {
             }
         }
@@ -185,17 +352,28 @@ class ZenxQuoteRater
             $units = max(1, (int)ceil($qty - 0.000001));
             $unitWeight = $weight;
             $quantity = $qty;
+            // A stated per-carton weight in the description
+            // ("45 LB per CT") is the manufacturer's carton
+            // weight and wins over catalog weight x coverage, so
+            // the panel total matches the quote quantity totals.
+            $cartonWeight = class_exists('ZenxQuoteManager', false)
+                ? ZenxQuoteManager::cartonWeightForProduct($p) : 0.0;
             if ($basis === 'carton') {
-                // Catalog weight is per square foot when the product
-                // is sold by area (order minimum = coverage).
-                if ($orderMin > 1) {
+                if ($cartonWeight > 0) {
+                    $unitWeight = $cartonWeight;
+                } elseif ($orderMin > 1) {
+                    // Catalog weight is per square foot when the
+                    // product is sold by area (order min = coverage).
                     $unitWeight = $weight * ($coverage > 0 ? $coverage : $orderMin);
                 }
                 $quantity = $coverage > 0 ? $qty * $coverage : $qty;
             } elseif ($basis === 'sqft') {
                 $units = 1;
-                $unitWeight = $weight * $qty;
+                $unitWeight = $weight > 0 ? $weight * $qty
+                    : ($cartonWeight > 0 && $coverage > 0
+                        ? $cartonWeight / $coverage * $qty : 0.0);
             }
+            $weightKnown = $weight > 0 || $cartonWeight > 0;
             $palletQty = (float)($p['products_pallet_qty'] ?? 0);
             $pallets = 0;
             if ($unitWeight > 0 || $palletQty > 0) {
@@ -225,7 +403,7 @@ class ZenxQuoteRater
                 'quantity' => $quantity,
                 'unit_weight' => round($unitWeight, 4),
                 'total_weight' => round($unitWeight * $units, 2),
-                'weight_known' => $weight > 0,
+                'weight_known' => $weightKnown,
                 'length' => (float)($p['products_length'] ?? 0),
                 'width' => (float)($p['products_width'] ?? 0),
                 'height' => (float)($p['products_height'] ?? 0),
@@ -236,14 +414,39 @@ class ZenxQuoteRater
                     ?? $p['products_freightquote_class'] ?? '')),
                 'pallet_qty' => $palletQty,
                 'pallets' => $pallets,
+                'pallet_rider' => false,
                 'own_box' => (int)($p['product_ships_in_own_box'] ?? 0) === 1,
                 'manufacturer_id' => (int)($p['manufacturers_id'] ?? 0),
                 'master_category_id' => (int)($p['master_categories_id'] ?? 0),
                 'custom_value' => (string)($p['__custom_value'] ?? ''),
                 'vendor' => trim((string)($p['vendor'] ?? '')),
+                'manufacturer' => trim((string)($p['manufacturers_name'] ?? '')),
                 'price' => (float)($it['unit_price'] ?? 0),
                 'line_total' => round($qty * (float)($it['unit_price'] ?? 0), 2),
             ];
+        }
+        // Light lines ride the heaviest line's pallet(s), exactly
+        // as Elite consolidates freight (Dec 22, 2026): a 4 lb
+        // transition line must not add its own pallet to a
+        // 3,960 lb flooring quote (88 cartons = 2 pallets at
+        // 963.6 sq ft/pallet, not 3). Heavy lines (>=150 lb)
+        // keep their own pallet(s); with no heavy line,
+        // everything rides the heaviest line's pallet.
+        if (count($lines) > 1) {
+            $mainIdx = 0;
+            foreach ($lines as $i => $line) {
+                if ($line['total_weight'] > $lines[$mainIdx]['total_weight']) {
+                    $mainIdx = $i;
+                }
+            }
+            $hasHeavy = $lines[$mainIdx]['total_weight'] >= 150;
+            foreach ($lines as $i => $line) {
+                if ($i !== $mainIdx
+                    && (!$hasHeavy || $line['total_weight'] < 150)) {
+                    $lines[$i]['pallets'] = 0;
+                    $lines[$i]['pallet_rider'] = true;
+                }
+            }
         }
         return $lines;
     }
@@ -458,6 +661,28 @@ class ZenxQuoteRater
         $units = array_sum(array_column($lines, 'units'));
         $packages = self::defaultPackages($lines);
         $pallets = array_sum(array_column($lines, 'pallets'));
+        $palletNotes = [];
+        foreach ($lines as $line) {
+            if (!empty($line['pallet_rider'])) {
+                $palletNotes[] = $line['model'] !== ''
+                    ? $line['model'] . ' rides the main pallet(s)'
+                    : 'Light line rides the main pallet(s)';
+            } elseif ((float)$line['pallet_qty'] > 0
+                && (float)$line['coverage'] > 0) {
+                $perPalletSqft = (float)$line['pallet_qty'];
+                $orderMin = (float)($line['coverage'] ?? 0);
+                // pallet_qty on area-sold flooring is sq ft/pallet
+                // when it divides to a sane carton count.
+                $cartonsPerPallet = $perPalletSqft / $orderMin;
+                if ($cartonsPerPallet >= 10) {
+                    $palletNotes[] = ZenxQuoteManager::qty($perPalletSqft)
+                        . ' sq ft/pallet ('
+                        . ZenxQuoteManager::qty($cartonsPerPallet)
+                        . ' cartons)';
+                }
+            }
+        }
+        $palletNote = implode(' · ', array_unique($palletNotes));
         $dims = [0.0, 0.0, 0.0];
         foreach ($packages as $package) {
             $dims[0] = max($dims[0], (float)($package['length'] ?? 0));
@@ -466,10 +691,31 @@ class ZenxQuoteRater
         }
         $palletDims = [48.0, 40.0, 48.0];
         foreach ($lines as $line) {
+            // Blank freight height: same auto pallet height
+            // Elite rates at checkout (stack on the footprint
+            // plus the pallet), so the panel default matches.
+            $freightHeight = (float)$line['freight_height'];
+            if ($freightHeight <= 0
+                && (float)$line['freight_length'] > 0
+                && (float)$line['freight_width'] > 0
+                && self::elite() !== null
+                && method_exists('zenxeliteshipper', 'autoPalletHeight')) {
+                $palletIn = defined('MODULE_SHIPPING_ZENXELITESHIPPER_FREIGHT_PALLET_HEIGHT_IN')
+                    ? (float)MODULE_SHIPPING_ZENXELITESHIPPER_FREIGHT_PALLET_HEIGHT_IN : 5.0;
+                $auto = zenxeliteshipper::autoPalletHeight(
+                    (float)$line['freight_length'],
+                    (float)$line['freight_width'],
+                    (float)$line['length'], (float)$line['width'],
+                    (float)$line['height'],
+                    max(1, (int)ceil((int)$line['units']
+                        / max(1, (int)$line['pallets']))),
+                    max(0.0, $palletIn));
+                if ($auto > 0) $freightHeight = (float)$auto;
+            }
             $candidate = [
                 $line['freight_length'] > 0 ? $line['freight_length'] : $line['length'],
                 $line['freight_width'] > 0 ? $line['freight_width'] : $line['width'],
-                $line['freight_height'] > 0 ? $line['freight_height'] : $line['height'],
+                $freightHeight > 0 ? $freightHeight : $line['height'],
             ];
             if (min($candidate) > 0) {
                 $palletDims = $candidate;
@@ -486,6 +732,7 @@ class ZenxQuoteRater
             'country' => 'US', 'label' => 'Store origin',
         ];
         $originLabel = 'Store origin';
+        $originAuto = '';
         $vendorPickup = '';
         $originWarnings = [];
         $methods = self::eliteMethodsForLines($lines);
@@ -503,6 +750,14 @@ class ZenxQuoteRater
                     'postcode' => trim((string)$best['source_postcode']),
                 ]);
                 $originLabel = trim((string)$best['admin_title']);
+                $makers = array_values(array_unique(array_filter(array_merge(
+                    array_column($lines, 'manufacturer'),
+                    array_column($lines, 'vendor')))));
+                $originAuto = 'Auto from Elite method “' . $originLabel . '”'
+                    . ($makers !== [] ? ' for ' . implode(', ', $makers) : '')
+                    . ' — ships from ' . trim((string)$best['source_city']) . ', '
+                    . strtoupper(trim((string)$best['source_state'])) . ' '
+                    . trim((string)$best['source_postcode']) . '. Change it below if needed.';
             }
             $sources = [];
             foreach ($enabled as $method) {
@@ -528,6 +783,20 @@ class ZenxQuoteRater
                     . 'split the quote if they really ship separately.';
             }
         }
+        // A ships-from staff already saved on this quote wins over
+        // the auto pick, so reopening never silently re-rates from
+        // somewhere else. The auto note above still shows what
+        // Elite would pick from the items' manufacturer/vendor.
+        if (trim((string)($meta['origin_zip'] ?? '')) !== '') {
+            $origin = array_merge($origin, [
+                'city' => trim((string)($meta['origin_city'] ?? '')),
+                'state' => strtoupper(trim((string)($meta['origin_state'] ?? ''))),
+                'postcode' => trim((string)$meta['origin_zip']),
+            ]);
+            if (trim((string)($meta['origin_label'] ?? '')) !== '') {
+                $originLabel = trim((string)$meta['origin_label']);
+            }
+        }
         // Store origin carries only a ZIP in core Zen Cart; fill
         // town/state from an Elite source at the same ZIP so parcel
         // rating has a complete ship-from.
@@ -550,6 +819,24 @@ class ZenxQuoteRater
         foreach ($lines as $line) {
             if (!$line['weight_known']) $unknownWeight[] = $line['name'];
         }
+        // Destination: saved rating inputs first, else the
+        // customer's town/ZIP. State comes from the ZIP itself —
+        // never from a shop-wide default (that is how a PA ZIP
+        // once rated as FL). A saved state that disagrees with
+        // its ZIP is corrected here and flagged, not rated.
+        $destCity = trim((string)($meta['dest_city'] ?? $answers['town'] ?? ''));
+        $destZip = trim((string)($meta['dest_zip'] ?? $answers['zip'] ?? ''));
+        $destState = strtoupper(trim((string)($meta['dest_state'] ?? '')));
+        $zipState = self::stateForZip($destZip);
+        if ($zipState !== '' && $destState !== '' && $destState !== $zipState) {
+            $originWarnings[] = 'Destination state was saved as ' . $destState
+                . ' but ZIP ' . $destZip . ' is in ' . $zipState
+                . ' — corrected to ' . $zipState . '. Re-rate before sending.';
+            $destState = $zipState;
+        } elseif ($destState === '') {
+            $destState = $zipState;
+        }
+        [$taxChoice, $taxExemptAuto, $taxNote] = self::taxChoice($meta, $destState);
         return [
             'lines' => $lines,
             'total_weight' => $totalWeight,
@@ -557,6 +844,7 @@ class ZenxQuoteRater
             'package_count' => count($packages),
             'packages' => $packages,
             'pallets' => max(1, $pallets),
+            'pallet_note' => $palletNote,
             'dims' => $dims,
             'pallet_dims' => $palletDims,
             'freight_class' => $lines[0]['freight_class'] ?? '',
@@ -566,11 +854,18 @@ class ZenxQuoteRater
             'vendor_pickup_suggestion' => $vendorPickup,
             'warnings' => $originWarnings,
             'unknown_weight' => $unknownWeight,
-            'dest_city' => (string)($meta['dest_city'] ?? $answers['town'] ?? ''),
-            'dest_state' => (string)($meta['dest_state']
-                ?? ZenxQuoteManager::cfg('RATING_DEFAULT_STATE', '')),
-            'dest_zip' => (string)($meta['dest_zip'] ?? $answers['zip'] ?? ''),
+            'dest_city' => $destCity,
+            'dest_state' => $destState,
+            'dest_zip' => $destZip,
             'dest_address' => (string)($meta['dest_address'] ?? ''),
+            'dest_source' => (string)($meta['dest_source']
+                ?? ($destZip !== '' ? 'questionnaire' : 'manual')),
+            'customer_addresses' => self::customerAddresses($quote),
+            'tax_choice' => $taxChoice,
+            'tax_exempt_auto' => $taxExemptAuto,
+            'tax_note' => $taxNote,
+            'home_state' => self::homeState(),
+            'origin_auto' => $originAuto,
             'residential' => (string)($meta['residential'] ?? 'residential'),
             'delivery_location' => (string)($meta['delivery_location'] ?? 'Residence'),
             'destination_type' => (string)($meta['destination_type']
@@ -686,12 +981,9 @@ class ZenxQuoteRater
         $destZip = trim((string)($input['dest_zip'] ?? ''));
         $destCity = trim((string)($input['dest_city'] ?? ''));
         $destState = strtoupper(trim((string)($input['dest_state'] ?? '')));
-        if ($destZip === '') {
-            return [[], 'Enter the destination ZIP code first.', [], []];
-        }
-        if ($type === 'ship_parcel' && ($destCity === '' || $destState === '')) {
-            return [[], 'Parcel rating needs the destination town and state '
-                . 'as well as the ZIP.', [], []];
+        $destError = self::addressError($destCity, $destState, $destZip, 'Destination');
+        if ($destError !== '') {
+            return [[], $destError, [], []];
         }
         $totalWeight = (float)($input['total_weight'] ?? 0);
         if ($totalWeight <= 0) $totalWeight = $defaults['total_weight'];
@@ -712,8 +1004,10 @@ class ZenxQuoteRater
             'country' => 'US',
             'label' => trim((string)($input['origin_label'] ?? $defaults['origin_label'])),
         ];
-        if ($origin['postcode'] === '') {
-            return [[], 'Enter the ships-from ZIP code first.', [], []];
+        $originError = self::addressError((string)$origin['city'],
+            (string)$origin['state'], (string)$origin['postcode'], 'Ships-from');
+        if ($originError !== '') {
+            return [[], $originError, [], []];
         }
         $residential = ($input['residential'] ?? 'residential') !== 'commercial';
         $dest = [
@@ -741,6 +1035,10 @@ class ZenxQuoteRater
                 . ' ' . $origin['postcode']),
             'dest' => trim($destCity . ', ' . $destState . ' ' . $destZip),
             'source' => self::rateSourceLabel(),
+            'origin_label' => $origin['label'],
+            'route' => trim($origin['label'] . ' — ' . $origin['city'] . ', '
+                . $origin['state'] . ' ' . $origin['postcode'])
+                . ' → ' . trim($destCity . ', ' . $destState . ' ' . $destZip),
         ];
         if ($type === 'ship_parcel') {
             $packages = self::parcelPackages($defaults, $input, $totalWeight);
@@ -934,21 +1232,45 @@ class ZenxQuoteRater
         unset($line);
         $pallets = (int)($input['pallet_count'] ?? 0);
         if ($pallets > 0 && $pallets !== $defaults['pallets']
-            && $pallets <= 100 && count($lines) === 1) {
-            // Split the one line across the requested pallets so
-            // Elite's pallet math lands on that count.
-            $line = $lines[0];
-            $split = [];
-            $unitsEach = max(1, (int)ceil($line['units'] / $pallets));
-            for ($i = 0; $i < $pallets; $i++) {
-                $part = $line;
-                $part['units'] = $unitsEach;
-                $part['quantity'] = $line['quantity'] / $pallets;
-                $part['unit_weight'] = round(
-                    $totalWeight / $pallets / $unitsEach, 4);
-                $split[] = $part;
+            && $pallets <= 100 && $lines !== []) {
+            // Staff pallet count wins: split the heaviest line
+            // across the pallets left after other heavy lines'
+            // own pallets, so Elite's pallet math (which
+            // consolidates light riders onto the heaviest line)
+            // lands on the requested count. Riders stay riders.
+            $mainIdx = 0;
+            foreach ($lines as $i => $line) {
+                if ($line['total_weight']
+                    > $lines[$mainIdx]['total_weight']) {
+                    $mainIdx = $i;
+                }
             }
-            return $split;
+            $otherPallets = 0;
+            foreach ($lines as $i => $line) {
+                if ($i !== $mainIdx) {
+                    $otherPallets += (int)($line['pallets'] ?? 0);
+                }
+            }
+            $mainPallets = max(1, $pallets - $otherPallets);
+            $main = $lines[$mainIdx];
+            $mainWeight = (float)$main['unit_weight']
+                * (int)$main['units'];
+            $unitsEach = max(1, (int)ceil($main['units'] / $mainPallets));
+            $out = [];
+            foreach ($lines as $i => $line) {
+                if ($i !== $mainIdx) { $out[] = $line; continue; }
+                for ($k = 0; $k < $mainPallets; $k++) {
+                    $part = $main;
+                    $part['units'] = $unitsEach;
+                    $part['quantity'] = $main['quantity'] / $mainPallets;
+                    $part['unit_weight'] = round(
+                        $mainWeight / $mainPallets / $unitsEach, 4);
+                    $part['total_weight'] = round(
+                        $mainWeight / $mainPallets, 2);
+                    $out[] = $part;
+                }
+            }
+            return $out;
         }
         return $lines;
     }

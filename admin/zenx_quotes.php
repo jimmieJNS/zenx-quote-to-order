@@ -5,6 +5,9 @@
  * expiry, duplicate/revise with versions, send pay link, convert,
  * settings, and reports.
  */
+if (!is_file('includes/application_top.php')) {
+    die('Illegal Access');
+}
 require 'includes/application_top.php';
 require_once __DIR__ . '/includes/classes/ZenxQuoteManager.php';
 require_once __DIR__ . '/includes/classes/ZenxQuoteRater.php';
@@ -30,6 +33,25 @@ function zq_destination_semantics($type)
         'Freight terminal' => ['commercial', 'Terminal Pickup'],
     ];
     return $map[trim((string)$type)] ?? ['residential', 'Residence'];
+}
+function zq_state_select($name, $value, $id = '')
+{
+    $value = strtoupper(trim((string)$value));
+    $html = '<select name="' . zq_e($name) . '"'
+        . ($id !== '' ? ' id="' . zq_e($id) . '"' : '')
+        . ' class="form-control"><option value="">Choose state…</option>';
+    foreach (ZenxQuoteRater::usStates() as $code => $label) {
+        $html .= '<option value="' . $code . '"'
+            . ($value === $code ? ' selected' : '') . '>'
+            . $code . ' — ' . zq_e($label) . '</option>';
+    }
+    return $html . '</select>';
+}
+function zq_quote_meta($quote)
+{
+    $raw = trim((string)($quote['fulfillment_meta'] ?? ''));
+    $decoded = $raw !== '' ? json_decode($raw, true) : null;
+    return is_array($decoded) ? $decoded : [];
 }
 $adminId = isset($_SESSION['admin_id']) ? (int)$_SESSION['admin_id'] : 0;
 $action = (string)($_GET['action'] ?? '');
@@ -92,18 +114,70 @@ function zq_save_quote($quoteId, $adminId, $allowAutoTax = false)
                 : (ZenxQuoteManager::isLaborLineName((string)$lineName) ? 0 : 1),
         ];
     }
+    // Discount % (2026-12-28): staff naturally type "5" meaning
+    // 5% off; the Discount box alone is dollars, and 5 in the
+    // Deposit % box made "due now" 5% of the total instead.
+    // A posted discount_percent wins and is converted here, on
+    // the server, to dollars off the lines subtotal (shipping
+    // and tax are not discounted). Blank/0 keeps the $ amount.
+    $zqPostedSubtotal = 0.0;
+    foreach ($postedLines as $zqLine) {
+        $zqPostedSubtotal += (float)$zqLine['qty'] * (float)$zqLine['unit_price'];
+    }
+    $zqDiscountPercent = max(0.0, min(100.0, (float)($_POST['discount_percent'] ?? 0)));
+    $zqDiscountAmount = $zqDiscountPercent > 0
+        ? round($zqPostedSubtotal * $zqDiscountPercent / 100, 2)
+        : round(max(0.0, (float)($_POST['discount_amount'] ?? 0)), 2);
     $taxQuote = $quote;
     $taxQuote['shipping_amount'] = round(max(0.0, (float)($_POST['shipping_amount'] ?? 0)), 2);
-    $taxQuote['discount_amount'] = round(max(0.0, (float)($_POST['discount_amount'] ?? 0)), 2);
+    $taxQuote['discount_amount'] = $zqDiscountAmount;
     $taxItems = array_map(static fn($l) => [
         'products_name' => $l['name'], 'qty' => $l['qty'],
         'unit_price' => $l['unit_price'], 'taxable' => $l['taxable'],
     ], $postedLines);
+    // Destination + tax choice (v1.2.15): state defaults from the
+    // customer ZIP, never a shop-wide state; a ZIP/state mismatch
+    // blocks save/send instead of pricing freight/tax wrong.
+    $zqMeta = zq_quote_meta($quote);
+    $zqAnswers = ZenxQuoteManager::questionnaireAnswers($quote);
+    $zqDestCity = trim((string)($_POST['zq_rate_dest_city']
+        ?? $zqMeta['dest_city'] ?? $zqAnswers['town'] ?? ''));
+    $zqDestZip = trim((string)($_POST['zq_rate_dest_zip']
+        ?? $zqMeta['dest_zip'] ?? $zqAnswers['zip'] ?? ''));
+    $zqDestState = strtoupper(trim((string)($_POST['zq_rate_dest_state']
+        ?? $zqMeta['dest_state'] ?? '')));
+    if ($zqDestState === '') $zqDestState = ZenxQuoteRater::stateForZip($zqDestZip);
+    $zqFulfillmentPosted = ZenxQuoteManager::normalizeFulfillment(
+        $_POST['fulfillment'] ?? $quote['fulfillment'] ?? 'either');
+    if (in_array($zqFulfillmentPosted, ['ship_parcel', 'ship_freight'], true)) {
+        $zqAddrError = ZenxQuoteRater::addressError(
+            $zqDestCity, $zqDestState, $zqDestZip, 'Destination');
+        if ($zqAddrError !== '') return $zqAddrError . ' Quote not saved.';
+        $zqOriginCity = trim((string)($_POST['zq_rate_origin_city']
+            ?? $zqMeta['origin_city'] ?? ''));
+        $zqOriginState = strtoupper(trim((string)($_POST['zq_rate_origin_state']
+            ?? $zqMeta['origin_state'] ?? '')));
+        $zqOriginZip = trim((string)($_POST['zq_rate_origin_zip']
+            ?? $zqMeta['origin_zip'] ?? ''));
+        if ($zqOriginZip !== '') {
+            $zqOriginError = ZenxQuoteRater::addressError(
+                $zqOriginCity, $zqOriginState, $zqOriginZip, 'Ships-from');
+            if ($zqOriginError !== '') return $zqOriginError . ' Quote not saved.';
+        }
+    }
+    $zqTaxMeta = $zqMeta;
+    if (isset($_POST['zq_tax_choice'])) $zqTaxMeta['tax_choice'] = (string)$_POST['zq_tax_choice'];
+    [, $zqTaxExemptChoice] = ZenxQuoteRater::taxChoice($zqTaxMeta, $zqDestState);
+    $zqPostedExempt = isset($_POST['tax_exempt']) ? !empty($_POST['tax_exempt'])
+        : !empty($quote['tax_exempt']);
+    if ($zqTaxExemptChoice !== null
+        && in_array($zqFulfillmentPosted, ['ship_parcel', 'ship_freight', 'local_delivery', 'job_site'], true)) {
+        $zqPostedExempt = $zqTaxExemptChoice;
+    }
     [$taxAmount, $taxExempt, $taxOverride] = ZenxQuoteManager::resolveTax(
         $taxQuote, $taxItems,
         round(max(0.0, (float)($_POST['tax_amount'] ?? $quote['tax_amount'] ?? 0)), 2),
-        isset($_POST['tax_exempt']) ? !empty($_POST['tax_exempt'])
-            : !empty($quote['tax_exempt']),
+        $zqPostedExempt,
         isset($_POST['tax_override']) ? !empty($_POST['tax_override'])
             : !empty($quote['tax_override']),
         $allowAutoTax
@@ -119,7 +193,7 @@ function zq_save_quote($quoteId, $adminId, $allowAutoTax = false)
         . ", tax_amount = " . $taxAmount
         . (ZenxQuoteManager::hasTaxSchema()
             ? ", tax_exempt = " . $taxExempt . ", tax_override = " . $taxOverride : '')
-        . ", discount_amount = " . round(max(0.0, (float)($_POST['discount_amount'] ?? 0)), 2)
+        . ", discount_amount = " . $zqDiscountAmount
         . ", deposit_percent = " . max(0.0, min(100.0, (float)($_POST['deposit_percent'] ?? 0)))
         . ", deposit_override = " . (!empty($_POST['deposit_override']) ? 1 : 0)
         . (zq_has_payment_column() ? ", payment_method = '" . ZenxQuoteManager::normalizePaymentMethod($_POST['payment_method'] ?? '') . "'" : '')
@@ -137,6 +211,7 @@ function zq_save_quote($quoteId, $adminId, $allowAutoTax = false)
         ZenxQuoteManager::insertItem($quoteId, $postedLine);
     }
     ZenxQuoteManager::refreshTotals($quoteId);
+    ZenxQuoteManager::barrierReconcileAfterLineEdit($quoteId, $adminId);
     return '';
 }
 
@@ -232,7 +307,7 @@ function zq_fulfillment_detail_sql($quote)
         $decoded = json_decode($raw, true);
         if (is_array($decoded)) $meta = $decoded;
     }
-    $rateKeys = ['dest_city', 'dest_state', 'dest_zip', 'dest_address',
+    $rateKeys = ['dest_city', 'dest_state', 'dest_zip', 'dest_address', 'dest_source',
         'residential', 'delivery_location', 'destination_type', 'origin_city', 'origin_state',
         'origin_zip', 'origin_label'];
     foreach ($rateKeys as $key) {
@@ -247,6 +322,19 @@ function zq_fulfillment_detail_sql($quote)
     }
     if (isset($_POST['zq_rate_liftgate_present'])) {
         $meta['liftgate'] = !empty($_POST['zq_rate_liftgate']);
+    }
+    if (isset($_POST['zq_tax_choice'])
+        && in_array($_POST['zq_tax_choice'], ['auto', 'charge', 'exempt'], true)) {
+        $meta['tax_choice'] = $_POST['zq_tax_choice'];
+    }
+    foreach (['dest_state', 'origin_state'] as $stateKey) {
+        if (isset($meta[$stateKey])) $meta[$stateKey] = strtoupper(trim((string)$meta[$stateKey]));
+    }
+    // State follows the ZIP when they disagree (validated on save).
+    $zipState = ZenxQuoteRater::stateForZip((string)($meta['dest_zip'] ?? ''));
+    if ($zipState !== '' && ($meta['dest_state'] ?? '') !== $zipState
+        && isset($_POST['zq_rate_dest_zip'])) {
+        $meta['dest_state'] = $zipState;
     }
     return ", shipping_carrier = '"
         . zen_db_input(substr(trim((string)($_POST['shipping_carrier'] ?? '')), 0, 128)) . "'"
@@ -508,13 +596,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'ZENX_QUOTE_QUESTIONNAIRE_ENABLED', 'ZENX_QUOTE_QUESTIONNAIRE_CATEGORIES',
             'ZENX_QUOTE_QUESTIONNAIRE_LABEL_SIZE', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_CURRENT_FLOOR',
             'ZENX_QUOTE_QUESTIONNAIRE_LABEL_INSTALL', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_STAIRS',
-            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_TRANSITIONS', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_LOCATION',
+            'ZENX_QUOTE_QUESTIONNAIRE_LABEL_TRANSITIONS', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_ADDONS', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_LOCATION',
             'ZENX_QUOTE_QUESTIONNAIRE_LABEL_PHOTO', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_NOTES',
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_SIZE',
             'ZENX_QUOTE_QUESTIONNAIRE_TITLE', 'ZENX_QUOTE_QUESTIONNAIRE_INTRO',
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_CURRENT_FLOOR', 'ZENX_QUOTE_QUESTIONNAIRE_ASK_INSTALL',
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_STAIRS', 'ZENX_QUOTE_QUESTIONNAIRE_ASK_TRANSITIONS',
-            'ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT', 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_LABEL',
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_ADDONS', 'ZENX_QUOTE_ADDON_QUESTIONS',
+            'ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT', 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_OFFERED',
+            'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_LABEL',
             'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_PICKUP_LABEL', 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_LABEL',
             'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_SHIP_LABEL', 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_NOT_SURE_LABEL',
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_LOCATION', 'ZENX_QUOTE_QUESTIONNAIRE_ASK_PHOTO',
@@ -522,17 +612,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'ZENX_QUOTE_QUESTIONNAIRE_MIN_SECONDS', 'ZENX_QUOTE_ALLOW_GUEST',
             'ZENX_QUOTE_REQUIRE_PHONE', 'ZENX_QUOTE_DEFAULT_EXPIRY_DAYS', 'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT',
             'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT', 'ZENX_QUOTE_MATERIALS_ONLY_FULL_PAY',
+            'ZENX_QUOTE_INSTALL_SERVICE_AREA',
             'ZENX_QUOTE_TAX_MODE', 'ZENX_QUOTE_TAX_RATE_PERCENT', 'ZENX_QUOTE_TAX_ON_SHIPPING',
             'ZENX_QUOTE_PAYMENT_FEE_PERCENT', 'ZENX_QUOTE_PAYMENT_METHODS',
             'ZENX_QUOTE_PAYMENT_FEE_METHODS',
             'ZENX_QUOTE_REMINDER_MODE', 'ZENX_QUOTE_REMINDER_DAYS',
             'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE', 'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS',
             'ZENX_QUOTE_REMINDER_DIGEST', 'ZENX_QUOTE_REMINDER_DIGEST_EMAIL',
-            'ZENX_QUOTE_REMINDER_FROM_NAME', 'ZENX_QUOTE_TERMS', 'ZENX_QUOTE_EMAIL_CUSTOMER',
+            'ZENX_QUOTE_REMINDER_FROM_NAME', 'ZENX_QUOTE_TERMS', 'ZENX_QUOTE_EMAIL_CUSTOMER', 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS',
             'ZENX_QUOTE_EMAIL_ADMIN', 'ZENX_QUOTE_ADMIN_EMAIL', 'ZENX_QUOTE_AREA_ENABLED',
             'ZENX_QUOTE_AREA_CATEGORIES', 'ZENX_QUOTE_AREA_WASTE_PERCENT', 'ZENX_QUOTE_AREA_PRICE_BASIS',
             'ZENX_QUOTE_FULFILLMENT_TYPES', 'ZENX_QUOTE_RATING_ENABLED',
-            'ZENX_QUOTE_RATING_DEFAULT_STATE', 'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS'];
+            'ZENX_QUOTE_RATING_DEFAULT_STATE', 'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS',
+            'ZENX_QUOTE_BARRIER_ENABLED', 'ZENX_QUOTE_BARRIER_LABEL',
+            'ZENX_QUOTE_BARRIER_PRODUCT_ID', 'ZENX_QUOTE_BARRIER_PRODUCT_MODEL',
+            'ZENX_QUOTE_BARRIER_COVERAGE_SQFT', 'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES',
+            'ZENX_QUOTE_BARRIER_EXCLUDE_CATEGORY_NAMES', 'ZENX_QUOTE_BARRIER_PRODUCT_IDS',
+            'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES', 'ZENX_QUOTE_BARRIER_REQUIRE_CHOICE'];
         foreach ($keys as $key) {
             if (!isset($_POST[$key]) || !is_string($_POST[$key])) continue;
             $db->Execute("UPDATE " . TABLE_CONFIGURATION . " SET configuration_value = '"
@@ -571,6 +667,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'waste_percent' => ($_POST['line_waste'][$i] ?? ''),
                 'note' => (string)($_POST['line_note'][$i] ?? '')];
         }
+        $zqNewDestCity = trim((string)($_POST['zq_rate_dest_city'] ?? ''));
+        $zqNewDestZip = trim((string)($_POST['zq_rate_dest_zip'] ?? ''));
+        $zqNewDestState = strtoupper(trim((string)($_POST['zq_rate_dest_state'] ?? '')));
+        if ($zqNewDestState === '') $zqNewDestState = ZenxQuoteRater::stateForZip($zqNewDestZip);
+        $zqNewFulfillment = ZenxQuoteManager::normalizeFulfillment($_POST['fulfillment'] ?? 'either');
+        if (in_array($zqNewFulfillment, ['ship_parcel', 'ship_freight'], true)
+            || $zqNewDestZip !== '' || $zqNewDestCity !== '') {
+            $zqNewAddrError = ZenxQuoteRater::addressError(
+                $zqNewDestCity, $zqNewDestState, $zqNewDestZip, 'Destination');
+            if ($zqNewAddrError !== '') {
+                $messageStack->add_session($zqNewAddrError . ' Quote not created.', 'error');
+                zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=new'));
+            }
+        }
+        $zqNewTaxChoice = in_array($_POST['zq_tax_choice'] ?? '', ['auto','charge','exempt'], true)
+            ? $_POST['zq_tax_choice'] : 'auto';
+        [, $zqNewExempt] = ZenxQuoteRater::taxChoice(
+            ['tax_choice' => $zqNewTaxChoice], $zqNewDestState);
         [$quote, $err] = ZenxQuoteManager::createRequest([
             'name' => (string)($_POST['customer_name'] ?? ''),
             'email' => (string)($_POST['customer_email'] ?? ''),
@@ -579,12 +693,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'fulfillment' => (string)($_POST['fulfillment'] ?? 'either'),
             'notes' => (string)($_POST['notes'] ?? ''),
             'tax_amount' => (float)($_POST['tax_amount'] ?? 0),
-            'tax_exempt' => !empty($_POST['tax_exempt']),
+            'tax_exempt' => $zqNewExempt !== null ? $zqNewExempt : !empty($_POST['tax_exempt']),
             'tax_override' => !empty($_POST['tax_override']),
         ], $lines, true);
         if (!$quote) {
             $messageStack->add_session($err, 'error');
             zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=new'));
+        }
+        if (zq_has_fulfillment_columns()) {
+            $zqNewMeta = ['dest_city' => $zqNewDestCity, 'dest_state' => $zqNewDestState,
+                'dest_zip' => $zqNewDestZip,
+                'dest_address' => substr(trim((string)($_POST['zq_rate_dest_address'] ?? '')), 0, 128),
+                'dest_source' => 'manual', 'tax_choice' => $zqNewTaxChoice];
+            $db->Execute("UPDATE " . ZenxQuoteManager::quotesTable()
+                . " SET fulfillment_meta = '" . zen_db_input((string)json_encode($zqNewMeta)) . "'"
+                . " WHERE quote_id = " . (int)$quote['quote_id']);
+            ZenxQuoteManager::refreshTotals((int)$quote['quote_id']);
         }
         $messageStack->add_session('Quote ' . $quote['quote_number'] . ' created as draft', 'success');
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . (int)$quote['quote_id']));
@@ -609,12 +733,57 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . $quoteId));
     }
+    if ($action === 'payment_form_send') {
+        $zqKind = (($_POST['kind'] ?? '') === 'credit_card') ? 'credit_card' : 'check';
+        [$zqSent, $zqMsg] = ZenxQuoteManager::sendPaymentForm($quoteId, $zqKind,
+            trim((string)($_POST['payment_form_note'] ?? '')), $adminId);
+        $messageStack->add_session($zqMsg, $zqSent ? 'success' : 'error');
+        zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . $quoteId));
+    }
+    if ($action === 'send_preview') {
+        $zqQuote = ZenxQuoteManager::getQuote($quoteId);
+        if (!$zqQuote) {
+            $messageStack->add_session('Quote not found', 'error');
+        } elseif (ZenxQuoteManager::items($quoteId) === []) {
+            $messageStack->add_session('Add at least one line before sending', 'error');
+        } elseif (!filter_var(trim((string)$zqQuote['customer_email']), FILTER_VALIDATE_EMAIL)) {
+            $messageStack->add_session('This quote has no valid customer email address.', 'error');
+        } else {
+            ZenxQuoteManager::resetReminderCycle($quoteId);
+            ZenxQuoteManager::setStatus($quoteId, 'sent', 'Quote sent to customer.', $adminId, false);
+            ZenxQuoteManager::emailCustomer(ZenxQuoteManager::getQuote($quoteId), 'sent');
+            $messageStack->add_session('Quote ' . $zqQuote['quote_number']
+                . ' emailed to ' . $zqQuote['customer_email'], 'success');
+        }
+        zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . $quoteId));
+    }
+    if ($action === 'add_transitions') {
+        [$zqAdded, $zqUnresolved] = ZenxQuoteManager::addMatchedTransitions($quoteId, $adminId);
+        $messageStack->add_session($zqAdded !== []
+            ? 'Moldings added to items: ' . implode('; ', $zqAdded)
+                . ($zqUnresolved !== [] ? ' — still needs a hand pick: ' . implode(', ', $zqUnresolved) : '')
+            : ($zqUnresolved !== []
+                ? 'No unambiguous molding match for: ' . implode(', ', $zqUnresolved) . ' — add it by model in Items & pricing.'
+                : 'Transition moldings are already on the item list.'),
+            $zqAdded !== [] ? 'success' : 'error');
+        zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . $quoteId));
+    }
+    if ($action === 'barrier') {
+        [$zqBarrierQuote, $zqBarrierErr, $zqBarrierNotice] = ZenxQuoteManager::applyBarrierChoice(
+            $quoteId, (string)($_POST['barrier_choice'] ?? ''),
+            (string)($_POST['barrier_subfloor'] ?? ''),
+            (string)($_POST['barrier_install_state'] ?? ''),
+            !empty($_POST['barrier_ack']), 'admin', $adminId);
+        $messageStack->add_session($zqBarrierErr !== '' ? $zqBarrierErr : $zqBarrierNotice,
+            $zqBarrierErr !== '' ? 'error' : 'success');
+        zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . $quoteId));
+    }
     $quote = $quoteId > 0 ? ZenxQuoteManager::getQuote($quoteId) : null;
     if (!$quote) {
         $messageStack->add_session('Quote not found', 'error');
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES));
     }
-    if ($action === 'save' || $action === 'send' || $action === 'revise') {
+    if ($action === 'save' || $action === 'send' || $action === 'revise' || $action === 'preview') {
         if ($action === 'revise') {
             $v = ZenxQuoteManager::snapshotVersion($quoteId, $adminId);
             if ($v > 0) $messageStack->add_session('Previous quote saved as version ' . $v, 'success');
@@ -622,6 +791,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $err = zq_save_quote($quoteId, $adminId, $action === 'revise');
         if ($err !== '') {
             $messageStack->add_session($err, 'error');
+        } elseif ($action === 'preview') {
+            if (ZenxQuoteManager::items($quoteId) === []) {
+                $messageStack->add_session('Add at least one line before previewing the email', 'error');
+            } else {
+                $messageStack->add_session('Quote saved — this is the exact email the customer will get. Nothing has been sent yet.', 'success');
+                zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=email_preview&quote_id=' . $quoteId));
+            }
         } elseif ($action === 'send' || $action === 'revise') {
             $fresh = ZenxQuoteManager::getQuote($quoteId);
             if (ZenxQuoteManager::items($quoteId) === []) {
@@ -665,7 +841,7 @@ $r = $db->Execute("SELECT configuration_key, configuration_value FROM " . TABLE_
     . " WHERE configuration_key LIKE 'ZENX_QUOTE_%'");
 while (!$r->EOF) { $settings[$r->fields['configuration_key']] = $r->fields['configuration_value']; $r->MoveNext(); }
 $detail = null; $detailItems = []; $detailHistory = []; $detailVersions = [];
-if ($action === 'detail' && $quoteId > 0) {
+if (($action === 'detail' || $action === 'payment_form' || $action === 'email_preview') && $quoteId > 0) {
     $detail = ZenxQuoteManager::getQuote($quoteId);
     if ($detail) {
         $detailItems = ZenxQuoteManager::items($quoteId);
@@ -686,7 +862,7 @@ $sort = isset($sortOptions[(string)($_GET['sort'] ?? '')]) ? (string)$_GET['sort
 $perPage = 25;
 $page = max(1, (int)($_GET['page'] ?? 1));
 $rows = []; $rowItems = []; $listTotal = 0; $listPages = 1;
-if ($action !== 'detail') {
+if ($action !== 'detail' && $action !== 'payment_form' && $action !== 'email_preview') {
     $where = '1=1';
     if ($filterStatus === 'followup') {
         $where .= " AND " . ZenxQuoteManager::followUpWhereSql();
@@ -943,6 +1119,9 @@ body.zenx-admin-skin.zenx-dark .zenx-quote-admin .zq-set-preview{border-color:#3
 .zenx-quote-admin .zq-tax-note{display:block;margin-top:6px}
 .zenx-quote-admin .zq-badge-exempt{background:#dcfce7;color:#14532d}
 .zenx-quote-admin .zq-taxable-cell{text-align:center;vertical-align:middle}
+.zenx-quote-admin .zq-route-summary{margin-top:14px;padding:10px 14px;border-radius:8px;border:2px solid #2b6cb0;background:#e8f1fa;color:#173a5e;font-weight:700}
+.zenx-quote-admin .zq-origin-auto{display:block;margin-top:4px}
+body.zenx-admin-skin.zenx-dark .zenx-quote-admin .zq-route-summary,body.zenx-dark .zenx-quote-admin .zq-route-summary{background:#173a5e;color:#dbeafe;border-color:#60a5fa}
 .zenx-quote-admin .zq-taxable-cell input[type="checkbox"]{width:20px;height:20px;cursor:pointer}
 body.zenx-admin-skin.zenx-dark .zenx-quote-admin .zq-tax-exempt-btn,body.zenx-dark .zenx-quote-admin .zq-tax-exempt-btn{background:#1e242e;color:#8fc1f0;border-color:#8fc1f0}
 body.zenx-admin-skin.zenx-dark .zenx-quote-admin .zq-tax-exempt-btn:hover,body.zenx-dark .zenx-quote-admin .zq-tax-exempt-btn:hover{background:#27313f}
@@ -970,6 +1149,9 @@ body.zenx-admin-skin.zenx-dark .zq-ac-item.zq-ac-active,body.zenx-dark .zq-ac-it
 body.zenx-admin-skin.zenx-dark .zq-ac-meta,body.zenx-dark .zq-ac-meta,[data-bs-theme="dark"] .zq-ac-meta,body.dark .zq-ac-meta{color:#aebac7}
 body.zenx-admin-skin.zenx-dark .zq-ac-empty,body.zenx-dark .zq-ac-empty,[data-bs-theme="dark"] .zq-ac-empty,body.dark .zq-ac-empty{color:#c7d5e4}
 body.zenx-admin-skin.zenx-dark .zenx-quote-admin .zq-line-link{color:#9aa7b5}
+.zenx-quote-admin .zq-qty-totals{margin:12px 0;padding:10px 14px;border:1px solid #b6c9dd;border-radius:8px;background:#eef4fa;color:#173a5c;font-weight:700}
+body.zenx-admin-skin.zenx-dark .zenx-quote-admin .zq-qty-totals,body.zenx-dark .zenx-quote-admin .zq-qty-totals,[data-bs-theme="dark"] .zenx-quote-admin .zq-qty-totals,body.dark .zenx-quote-admin .zq-qty-totals{background:#1d2a3a;border-color:#3d5875;color:#dbeafe}
+@media print{.zenx-quote-admin .zq-qty-totals{background:#fff!important;border-color:#666;color:#000!important}}
 @media print{.zq-ac-dropdown{display:none!important}}
 </style>
 </head>
@@ -1011,7 +1193,7 @@ body.zenx-admin-skin.zenx-dark .zenx-quote-admin .zq-line-link{color:#9aa7b5}
 Add, edit, reorder, enable/disable or delete questions below. Answers show on the quote in admin,
 in the store and customer emails, and on the customer's quote page — with the labels as they were
 when the customer answered, so editing the form never changes old quotes.</p>
-<p><strong>Built-in questions</strong> (room size, stairs, transitions, how do you want to get it,
+<p><strong>Built-in questions</strong> (room size, stairs, transitions, product add-ons by category, how do you want to get it,
 town/ZIP, photo, contact) keep their special behavior. A salon, for example, can delete the flooring
 questions and add a service dropdown, a date, a stylist choice and add-on checkboxes instead.</p>
 <?php echo zen_draw_form('zq_form_rename', FILENAME_ZENX_QUOTES, 'action=form_rename', 'post');
@@ -1087,7 +1269,7 @@ echo zen_draw_hidden_field('question_id', $zqEditing !== null ? $zqEditing['id']
 <input type="text" name="new_id" class="form-control" maxlength="64" value="" placeholder="e.g. service"></div>
 <?php } ?>
 </div>
-<label>Options — dropdown / radio / checkboxes / transitions / fulfillment only, one per line.
+<label>Options — dropdown / radio / checkboxes / transitions / fulfillment only, one per line. Product add-ons ignore this box; their questions come from Settings &gt; Popup questions &gt; Product add-on questions.
 Write just the label, or <code>value | Label</code> to control the stored value.</label>
 <textarea name="options" class="form-control" rows="6" placeholder="Haircut&#10;color | Hair color&#10;Highlights"><?php echo zq_e(trim($zqOptionsText)); ?></textarea>
 <div class="grid">
@@ -1193,15 +1375,20 @@ $fields = [
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_INSTALL' => ['Question label: installation (blank = default)', 'text'],
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_STAIRS' => ['Question label: stairs (blank = default)', 'text'],
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_TRANSITIONS' => ['Question label: transitions (blank = default)', 'text'],
+ 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_ADDONS' => ['Question label: product add-ons (blank = default)', 'text'],
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_LOCATION' => ['Question label: town / city (blank = default)', 'text'],
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_PHOTO' => ['Question label: photo (blank = default)', 'text'],
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_NOTES' => ['Question label: notes (blank = default)', 'text'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_SIZE' => ['Ask: size / area (length x width, sq ft, waste)', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_CURRENT_FLOOR' => ['Ask: current floor', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_INSTALL' => ['Ask: installation vs materials only', 'bool'],
+ 'ZENX_QUOTE_INSTALL_SERVICE_AREA' => ['Installation service area — ZIPs, ZIP prefixes (346*) and/or towns, comma separated (blank = installation offered everywhere)', 'area'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_STAIRS' => ['Ask: stairs + step count', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_TRANSITIONS' => ['Ask: transitions / moldings', 'bool'],
+ 'ZENX_QUOTE_QUESTIONNAIRE_ASK_ADDONS' => ['Ask: product add-ons (seeds unsaved forms / Flooring preset)', 'bool'],
+ 'ZENX_QUOTE_ADDON_QUESTIONS' => ['Product add-on questions — one per line: category IDs | question | summary label | excluded names (e.g. 17 | Do you need thinset quoted? | Thinset)', 'area'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT' => ['Ask: how do you want to get it? (pickup / delivery / ship / not sure)', 'bool'],
+ 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_OFFERED' => ['Offer the delivery-to-job-site choice (off = always ship freight)', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_LABEL' => ['Fulfillment question label', 'text'],
  'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_PICKUP_LABEL' => ['Fulfillment pickup label', 'text'],
  'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_LABEL' => ['Fulfillment delivery label', 'text'],
@@ -1233,6 +1420,7 @@ $fields = [
  'ZENX_QUOTE_REMINDER_FROM_NAME' => ['Reminder from / sign-off name (blank = store name)', 'text'],
  'ZENX_QUOTE_TERMS' => ['Quote terms (optional)', 'area'],
  'ZENX_QUOTE_EMAIL_CUSTOMER' => ['Email customer on updates', 'bool'],
+ 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => ['Attach check + credit card forms to quote email (three payment choices before the pay link)', 'bool'],
  'ZENX_QUOTE_EMAIL_ADMIN' => ['Email admin on quote activity', 'bool'],
  'ZENX_QUOTE_ADMIN_EMAIL' => ['Admin notification email (blank = store owner)', 'text'],
  'ZENX_QUOTE_AREA_ENABLED' => ['Area (square foot) quoting', 'bool'],
@@ -1241,8 +1429,18 @@ $fields = [
  'ZENX_QUOTE_AREA_PRICE_BASIS' => ['Area catalog price basis', 'basis'],
  'ZENX_QUOTE_FULFILLMENT_TYPES' => ['Admin fulfillment types (key|Label, comma separated; blank = Pickup at store, Local delivery, Ship parcel, Ship freight, Vendor pickup, Installation job site)', 'area'],
  'ZENX_QUOTE_RATING_ENABLED' => ['Live parcel/freight rating panel (needs zenX Elite Shipper)', 'bool'],
- 'ZENX_QUOTE_RATING_DEFAULT_STATE' => ['Rating destination state default (e.g. FL; blank = type it each time)', 'text'],
+ 'ZENX_QUOTE_RATING_DEFAULT_STATE' => ['Shop tax / home state (e.g. FL — destination state itself comes from the customer ZIP)', 'text'],
  'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS' => ['Vendor pickup locations (one per line, offered as suggestions)', 'area'],
+ 'ZENX_QUOTE_BARRIER_ENABLED' => ['Vapor barrier choice on quotes (add / already have / opt out / wood-other)', 'bool'],
+ 'ZENX_QUOTE_BARRIER_LABEL' => ['Vapor barrier label (e.g. Visqueen (6-mil vapor barrier))', 'text'],
+ 'ZENX_QUOTE_BARRIER_PRODUCT_ID' => ['Vapor barrier product ID (blank = use model)', 'text'],
+ 'ZENX_QUOTE_BARRIER_PRODUCT_MODEL' => ['Vapor barrier product model', 'text'],
+ 'ZENX_QUOTE_BARRIER_COVERAGE_SQFT' => ['Vapor barrier coverage, sq ft per roll (blank = from product)', 'text'],
+ 'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES' => ['Vapor barrier trigger category IDs — trees (e.g. residential LVP, laminate)', 'text'],
+ 'ZENX_QUOTE_BARRIER_EXCLUDE_CATEGORY_NAMES' => ['Vapor barrier excluded category names (e.g. Moldings,Glue Down)', 'text'],
+ 'ZENX_QUOTE_BARRIER_PRODUCT_IDS' => ['Product IDs that count as a barrier already on a quote', 'text'],
+ 'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES' => ['High-moisture install states, stronger wording (e.g. FL)', 'text'],
+ 'ZENX_QUOTE_BARRIER_REQUIRE_CHOICE' => ['Require vapor barrier choice before accept/pay', 'bool'],
 ];
 $selects = [
  'mode' => ['product_cart' => 'Product pages + cart', 'product' => 'Product pages only', 'cart' => 'Cart only', 'off' => 'Off'],
@@ -1274,15 +1472,20 @@ $zqDefaults = [
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_INSTALL' => 'blank (default wording)',
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_STAIRS' => 'blank (default wording)',
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_TRANSITIONS' => 'blank (default wording)',
+ 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_ADDONS' => 'blank (default wording)',
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_LOCATION' => 'blank (default wording)',
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_PHOTO' => 'blank (default wording)',
  'ZENX_QUOTE_QUESTIONNAIRE_LABEL_NOTES' => 'blank (default wording)',
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_SIZE' => 'No',
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_CURRENT_FLOOR' => 'No',
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_INSTALL' => 'No',
+ 'ZENX_QUOTE_INSTALL_SERVICE_AREA' => 'blank (installation offered everywhere)',
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_STAIRS' => 'No',
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_TRANSITIONS' => 'No',
+ 'ZENX_QUOTE_QUESTIONNAIRE_ASK_ADDONS' => 'No',
+ 'ZENX_QUOTE_ADDON_QUESTIONS' => 'blank (no add-on questions asked)',
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT' => 'Yes',
+ 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_OFFERED' => 'Yes',
  'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_LABEL' => 'How do you want to get it?',
  'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_PICKUP_LABEL' => 'Pickup at store',
  'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_LABEL' => 'Delivery to job site',
@@ -1314,6 +1517,7 @@ $zqDefaults = [
  'ZENX_QUOTE_REMINDER_FROM_NAME' => 'blank (store name)',
  'ZENX_QUOTE_TERMS' => 'blank (no terms shown)',
  'ZENX_QUOTE_EMAIL_CUSTOMER' => 'Yes',
+      'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => 'Yes',
  'ZENX_QUOTE_EMAIL_ADMIN' => 'Yes',
  'ZENX_QUOTE_ADMIN_EMAIL' => 'blank (store owner email)',
  'ZENX_QUOTE_AREA_ENABLED' => 'No',
@@ -1322,8 +1526,18 @@ $zqDefaults = [
  'ZENX_QUOTE_AREA_PRICE_BASIS' => 'Catalog price is per sq ft',
  'ZENX_QUOTE_FULFILLMENT_TYPES' => 'blank (all six types, default labels)',
  'ZENX_QUOTE_RATING_ENABLED' => 'Yes',
- 'ZENX_QUOTE_RATING_DEFAULT_STATE' => 'blank (type it each time)',
+ 'ZENX_QUOTE_RATING_DEFAULT_STATE' => 'blank (set your shop state, e.g. FL)',
  'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS' => 'blank (no suggestions)',
+ 'ZENX_QUOTE_BARRIER_ENABLED' => 'No (opt-in; set product + trigger categories first)',
+ 'ZENX_QUOTE_BARRIER_LABEL' => 'Vapor barrier',
+ 'ZENX_QUOTE_BARRIER_PRODUCT_ID' => 'blank (use model)',
+ 'ZENX_QUOTE_BARRIER_PRODUCT_MODEL' => 'blank',
+ 'ZENX_QUOTE_BARRIER_COVERAGE_SQFT' => 'blank (from product name/description)',
+ 'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES' => 'blank (never triggers)',
+ 'ZENX_QUOTE_BARRIER_EXCLUDE_CATEGORY_NAMES' => 'blank (none pruned)',
+ 'ZENX_QUOTE_BARRIER_PRODUCT_IDS' => 'blank (only the Add product counts)',
+ 'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES' => 'blank (same wording everywhere)',
+ 'ZENX_QUOTE_BARRIER_REQUIRE_CHOICE' => 'Yes',
 ];
 // One plain line under the fields that need it.
 $zqHelp = [
@@ -1335,6 +1549,9 @@ $zqHelp = [
  'ZENX_QUOTE_QUESTIONNAIRE_ENABLED' => 'On: the button opens the popup. Off: it opens the full quote form.',
  'ZENX_QUOTE_QUESTIONNAIRE_CATEGORIES' => 'Category trees where the popup opens; elsewhere the button uses the full form.',
  'ZENX_QUOTE_QUESTIONNAIRE_MIN_SECONDS' => 'Submissions faster than this are rejected as bots (with the honeypot field).',
+ 'ZENX_QUOTE_INSTALL_SERVICE_AREA' => 'When the job town/ZIP is outside this area, the popup takes the installation choice away, shows a materials-only note, and the quote is stored as materials only with no installation line (a delivery choice is stored as freight). A ZIP decides on its own; with no ZIP the town is matched. Blank = no restriction. Needs the town/ZIP question on the form.',
+ 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_OFFERED' => 'Off: the delivery-to-job-site choice leaves the popup (saved forms included — no form edit needed, and turning it back on restores it as saved), a delivery answer posted anyway is stored as Ship it (freight), and older quotes read as freight instead of delivery. Admin fulfillment types for staff (Local delivery / Installation job site) still work either way.',
+ 'ZENX_QUOTE_ADDON_QUESTIONS' => 'Each line asks Yes / No / Not sure in the popup when the product master category is inside the listed category trees and no excluded name appears in its category path (e.g. Glue Down prunes glue-down vinyl from a Visqueen question). Answers are stored on the quote for staff to price — nothing is added or priced automatically. The form must contain the Built-in: product add-ons question (Form builder); with blank rules that question hides itself.',
  'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT' => 'Used when the customer is not sure about installation, or did not answer. Staff can change it per quote.',
  'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT' => 'Due now when installation is included; the balance is due on completion. Staff can override per quote.',
  'ZENX_QUOTE_MATERIALS_ONLY_FULL_PAY' => 'Materials only (no installation) pays the full total up front instead of a deposit.',
@@ -1357,7 +1574,12 @@ $zqHelp = [
  'ZENX_QUOTE_AREA_CATEGORIES' => 'Comma list of category IDs for area-quoted products.',
  'ZENX_QUOTE_FULFILLMENT_TYPES' => 'Keys: pickup, local_delivery, ship_parcel, ship_freight, vendor_pickup, job_site. Omit a key to hide that type.',
  'ZENX_QUOTE_RATING_ENABLED' => 'Get-rates panel on Ship parcel / Ship freight quotes, through zenX Elite Shipper. Quote only — nothing is booked.',
+ 'ZENX_QUOTE_RATING_DEFAULT_STATE' => 'Your shop state for the per-quote Tax choice: Auto charges tax only when the destination is in this state and exempts out-of-state destinations. The destination state itself always comes from the customer ZIP / address picker — never from this setting.',
  'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS' => 'Offered as suggestions on vendor-pickup quotes; staff can always type a different one.',
+ 'ZENX_QUOTE_BARRIER_ENABLED' => 'On quotes with trigger-category flooring, the customer must add the calculated barrier rolls, say they already have one, opt out with an acknowledgment, or record a wood/other subfloor before accepting. Manufacturer/warranty wording for concrete — never a building-code claim. Already-sent quotes show it dynamically; nothing is re-emailed.',
+ 'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES' => 'Products count by master category inside these trees. Prune moldings/glue-down branches with the excluded-names setting.',
+ 'ZENX_QUOTE_BARRIER_COVERAGE_SQFT' => 'Rolls needed = quote flooring sq ft / coverage, rounded up. Price always from the catalog at add time; tax updates by the barrier amount only; shipping/freight after a sent quote is flagged for re-rate, never silently final.',
+ 'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES' => 'Wording emphasis only. The choice keys on concrete subfloor in every state.',
 ];
 // Sections in the order a shop works through them. 'advanced' fields
 // sit in a collapsed Advanced block inside their section. Any field
@@ -1376,17 +1598,20 @@ $zqSections = [
   'fields' => ['ZENX_QUOTE_QUESTIONNAIRE_ENABLED', 'ZENX_QUOTE_QUESTIONNAIRE_TITLE',
       'ZENX_QUOTE_QUESTIONNAIRE_INTRO', 'ZENX_QUOTE_QUESTIONNAIRE_ASK_SIZE',
       'ZENX_QUOTE_QUESTIONNAIRE_ASK_CURRENT_FLOOR', 'ZENX_QUOTE_QUESTIONNAIRE_ASK_INSTALL',
+      'ZENX_QUOTE_INSTALL_SERVICE_AREA',
       'ZENX_QUOTE_QUESTIONNAIRE_ASK_STAIRS', 'ZENX_QUOTE_QUESTIONNAIRE_ASK_TRANSITIONS',
+      'ZENX_QUOTE_QUESTIONNAIRE_ASK_ADDONS', 'ZENX_QUOTE_ADDON_QUESTIONS',
       'ZENX_QUOTE_QUESTIONNAIRE_ASK_PHOTO', 'ZENX_QUOTE_QUESTIONNAIRE_ASK_NOTES',
       'ZENX_QUOTE_QUESTIONNAIRE_PHOTO_MAX_MB'],
   'advanced' => ['ZENX_QUOTE_QUESTIONNAIRE_CATEGORIES', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_SIZE',
       'ZENX_QUOTE_QUESTIONNAIRE_LABEL_CURRENT_FLOOR', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_INSTALL',
-      'ZENX_QUOTE_QUESTIONNAIRE_LABEL_STAIRS', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_TRANSITIONS',
+      'ZENX_QUOTE_QUESTIONNAIRE_LABEL_STAIRS', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_TRANSITIONS', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_ADDONS',
       'ZENX_QUOTE_QUESTIONNAIRE_LABEL_PHOTO', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_NOTES',
       'ZENX_QUOTE_QUESTIONNAIRE_MIN_SECONDS']],
  ['id' => 'fulfillment', 'title' => '3. Fulfillment labels', 'open' => false,
-  'help' => '“How do you want to get it?” — the question, its four choices, and the town/ZIP that follows.',
-  'fields' => ['ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT', 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_LABEL',
+  'help' => '“How do you want to get it?” — the question, its choices, and the town/ZIP that follows.',
+  'fields' => ['ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT', 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_OFFERED',
+      'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_LABEL',
       'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_PICKUP_LABEL', 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_LABEL',
       'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_SHIP_LABEL', 'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_NOT_SURE_LABEL',
       'ZENX_QUOTE_QUESTIONNAIRE_ASK_LOCATION', 'ZENX_QUOTE_QUESTIONNAIRE_LABEL_LOCATION'],
@@ -1397,7 +1622,8 @@ $zqSections = [
       'ZENX_QUOTE_TAX_ON_SHIPPING', 'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT',
       'ZENX_QUOTE_MATERIALS_ONLY_FULL_PAY',
       'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT', 'ZENX_QUOTE_PAYMENT_FEE_PERCENT',
-      'ZENX_QUOTE_PAYMENT_METHODS', 'ZENX_QUOTE_PAYMENT_FEE_METHODS', 'ZENX_QUOTE_TERMS'],
+      'ZENX_QUOTE_PAYMENT_METHODS', 'ZENX_QUOTE_PAYMENT_FEE_METHODS',
+      'ZENX_QUOTE_ATTACH_PAYMENT_FORMS', 'ZENX_QUOTE_TERMS'],
   'advanced' => []],
  ['id' => 'reminders', 'title' => '5. Reminders', 'open' => false,
   'help' => 'Auto / Manual / Off, the reminder schedule, expired notice, follow-up list and daily digest. Preview what would send, or run the check now, in the panel below the Save bar.',
@@ -1419,6 +1645,13 @@ $zqSections = [
       'ZENX_QUOTE_RATING_DEFAULT_STATE'],
   'advanced' => ['ZENX_QUOTE_AREA_CATEGORIES', 'ZENX_QUOTE_FULFILLMENT_TYPES',
       'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS']],
+ ['id' => 'barrier', 'title' => '8. Vapor barrier (Visqueen)', 'open' => false,
+  'help' => 'Add / already-have / opt-out choice on click-lock flooring quotes. Set the barrier product, roll coverage and trigger categories, then turn it on.',
+  'fields' => ['ZENX_QUOTE_BARRIER_ENABLED', 'ZENX_QUOTE_BARRIER_LABEL',
+      'ZENX_QUOTE_BARRIER_PRODUCT_MODEL', 'ZENX_QUOTE_BARRIER_COVERAGE_SQFT',
+      'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES', 'ZENX_QUOTE_BARRIER_REQUIRE_CHOICE'],
+  'advanced' => ['ZENX_QUOTE_BARRIER_PRODUCT_ID', 'ZENX_QUOTE_BARRIER_EXCLUDE_CATEGORY_NAMES',
+      'ZENX_QUOTE_BARRIER_PRODUCT_IDS', 'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES']],
 ];
 $zqPlaced = [];
 foreach ($zqSections as $zqSection) {
@@ -1672,11 +1905,23 @@ echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']); ?>
 <?php foreach (ZenxQuoteManager::fulfillmentTypes() as $zqType => $zqTypeLabel) { ?>
 <option value="<?php echo zq_e($zqType); ?>"><?php echo zq_e($zqTypeLabel); ?></option>
 <?php } ?></select></div>
+<div><label>Destination town</label><input type="text" name="zq_rate_dest_city" id="zq-new-dest-city" class="form-control" placeholder="Ship-to town"></div>
+<div><label>Destination state</label><?php echo zq_state_select('zq_rate_dest_state', '', 'zq-new-dest-state'); ?></div>
+<div><label>Destination ZIP</label><input type="text" name="zq_rate_dest_zip" id="zq-new-dest-zip" class="form-control" inputmode="numeric" placeholder="State fills from ZIP">
+<small id="zq-new-dest-hint" aria-live="polite"></small></div>
+<div><label>Destination street address (optional)</label><input type="text" name="zq_rate_dest_address" class="form-control"></div>
+<div><label>Tax choice</label>
+<select name="zq_tax_choice" id="zq-new-tax-choice" class="form-control"
+ data-home-state="<?php echo zq_e(ZenxQuoteRater::homeState()); ?>">
+<option value="auto" selected>Auto from destination state<?php echo ZenxQuoteRater::homeState() !== '' ? ' (' . zq_e(ZenxQuoteRater::homeState()) . ' = tax, out of state = exempt)' : ''; ?></option>
+<option value="charge">Charge tax</option>
+<option value="exempt">Tax exempt</option>
+</select><small id="zq-new-tax-note" aria-live="polite"></small></div>
 </div>
 <input type="hidden" name="line_taxable_present" value="1">
 <table class="table" style="margin-top:14px"><thead><tr><th>Item</th><th>Model</th><th>Qty / Cartons</th><th>Area sq ft (flooring)</th><th>Waste %</th><th>Unit price</th><th title="Untick for labor/installation lines so auto tax excludes them">Taxable?</th><th>Note</th></tr></thead><tbody>
 <?php for ($i = 0; $i < 5; $i++) { ?>
-<tr><td><input type="text" name="line_name[]" class="form-control" autocomplete="off" placeholder="Start typing to search…">
+<tr data-zq-carton-lb="0" data-zq-per-sqft-lb="0" data-zq-each-lb="0" data-zq-coverage-fallback="0"><td><input type="text" name="line_name[]" class="form-control" autocomplete="off" placeholder="Start typing to search…">
 <input type="hidden" name="line_products_id[]" value="0">
 <input type="hidden" name="line_coverage[]" value="">
 <input type="hidden" name="line_unit_basis[]" value="each">
@@ -1691,6 +1936,7 @@ echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']); ?>
 <?php } ?>
 </tbody></table>
 <p class="zq-noprint"><button type="button" class="btn btn-default zq-add-item">+ Add another item</button></p>
+<p class="zq-qty-totals" aria-live="polite" style="display:none"></p>
 <p><small>Untick <strong>Taxable?</strong> on labor/installation lines so auto tax excludes them — a line named like labor unticks itself.</small></p>
 <div class="grid" style="margin-top:14px">
 <?php $zqNewQuote = ['status' => 'draft', 'tax_amount' => 0, 'tax_exempt' => 0,
@@ -1702,6 +1948,57 @@ zq_tax_controls($zqNewQuote, ZenxQuoteManager::totals($zqNewQuote, []), true); ?
 <label>Customer notes</label><textarea name="notes" class="form-control" rows="3"></textarea>
 <p style="margin-top:14px"><button type="submit" class="btn btn-primary">Create draft quote</button></p>
 </form></div>
+
+<?php } elseif ($action === 'email_preview' && $detail) { $q = $detail;
+$zqPreviewQuote = $q;
+$zqPreviewQuote['status'] = 'sent';
+[$zqSubject, $zqBody, $zqAttachments] = ZenxQuoteManager::sentQuoteEmail($zqPreviewQuote);
+$zqEmailOk = (bool)filter_var(trim((string)$q['customer_email']), FILTER_VALIDATE_EMAIL); ?>
+<div class="card">
+<h2>Preview email — quote <?php echo zq_e($q['quote_number']); ?></h2>
+<p>Nothing has been sent yet. This is the exact email
+<strong><?php echo zq_e($q['customer_name']); ?> &lt;<?php echo zq_e($q['customer_email']); ?>&gt;</strong>
+will get<?php if ($zqAttachments !== []) { ?>, with
+<strong><?php echo zq_e(implode(', ', array_column($zqAttachments, 'name'))); ?></strong> attached<?php } ?>.</p>
+<?php if (!$zqEmailOk) { ?><p><strong>This quote has no valid customer email address — fix it on the quote before sending.</strong></p><?php } ?>
+<p><label>Subject</label><input type="text" class="form-control" readonly value="<?php echo zq_e($zqSubject); ?>"></p>
+<p><label>Email</label>
+<textarea class="form-control" rows="30" readonly><?php echo zq_e($zqBody); ?></textarea></p>
+<?php echo zen_draw_form('zq_email_preview', FILENAME_ZENX_QUOTES, 'action=send_preview&quote_id=' . (int)$q['quote_id'], 'post');
+echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']);
+echo zen_draw_hidden_field('quote_id', (int)$q['quote_id']); ?>
+<p style="margin-top:14px">
+<?php if ($zqEmailOk) { ?><button type="submit" class="btn btn-primary">Confirm — send quote email</button><?php } ?>
+<a class="btn btn-default" href="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . (int)$q['quote_id'])); ?>">Cancel, back to quote</a>
+</p>
+</form>
+</div>
+
+<?php } elseif ($action === 'payment_form' && $detail) { $q = $detail;
+$zqKind = (($_GET['kind'] ?? '') === 'credit_card') ? 'credit_card' : 'check';
+[$zqSubject, $zqBody, $zqFile] = ZenxQuoteManager::paymentFormEmail($q, $zqKind);
+$zqFormLabel = $zqKind === 'credit_card' ? 'Credit Card Authorization' : 'Check Authorization'; ?>
+<div class="card">
+<h2>Send <?php echo zq_e($zqFormLabel); ?> form — quote <?php echo zq_e($q['quote_number']); ?></h2>
+<p>Nothing has been sent yet. This is the exact email
+<strong><?php echo zq_e($q['customer_name']); ?> &lt;<?php echo zq_e($q['customer_email']); ?>&gt;</strong>
+will get, with <strong><?php echo zq_e($zqFile); ?></strong> attached
+(quote number and amount filled in; bank/card fields blank for the customer to complete and sign).</p>
+<p><label>Subject</label><input type="text" class="form-control" readonly value="<?php echo zq_e($zqSubject); ?>"></p>
+<p><label>Email</label>
+<textarea class="form-control" rows="22" readonly><?php echo zq_e($zqBody); ?></textarea></p>
+<?php echo zen_draw_form('zq_payment_form', FILENAME_ZENX_QUOTES, 'action=payment_form_send&quote_id=' . (int)$q['quote_id'], 'post');
+echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']);
+echo zen_draw_hidden_field('quote_id', (int)$q['quote_id']);
+echo zen_draw_hidden_field('kind', $zqKind); ?>
+<p><label>Add a short note (optional, added near the end of the email)</label>
+<textarea name="payment_form_note" class="form-control" rows="2"></textarea></p>
+<p style="margin-top:14px">
+<button type="submit" class="btn btn-primary">Confirm — send form email</button>
+<a class="btn btn-default" href="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . (int)$q['quote_id'])); ?>">Cancel, back to quote</a>
+</p>
+</form>
+</div>
 
 <?php } elseif ($action === 'detail' && $detail) { $q = $detail; $t = ZenxQuoteManager::totals($q, $detailItems);
 $zqPairs = ZenxQuoteManager::questionnairePairs($q);
@@ -1762,6 +2059,12 @@ echo zen_draw_hidden_field('quote_id', (int)$q['quote_id']); ?>
 <?php } ?>
 </dl>
 <p><small>Quantities are the customer's estimate — confirm pricing and quantities before sending the quote.</small></p>
+<?php $zqTransitions = ZenxQuoteManager::transitionRequests($q);
+if ($zqTransitions !== []) { ?>
+<p class="zq-noprint"><button type="submit" class="btn btn-default btn-sm"
+ formaction="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES, 'action=add_transitions&quote_id=' . (int)$q['quote_id'])); ?>">Add matched moldings to items</button>
+<small>Matches each transition type to the molding in this flooring's collection/color at catalog price. Already-listed moldings are not duplicated; anything ambiguous is reported for a hand pick by model.</small></p>
+<?php } ?>
 <?php } else { ?>
 <p>No questionnaire answers on this quote<?php echo $zqSource['key'] === 'cart' ? ' — it came in from the cart' : ($zqSource['key'] === 'admin' ? ' — it was created in admin' : ' — it came through the full quote form'); ?>.</p>
 <?php } ?>
@@ -1858,7 +2161,7 @@ Picking a rate fills the amount and carrier/service above; then Save the quote.<
 · <?php echo zq_e(ZenxQuoteManager::qty($zqLine['length']) . 'x'
     . ZenxQuoteManager::qty($zqLine['width']) . 'x'
     . ZenxQuoteManager::qty($zqLine['height'])); ?> in<?php } ?>
-<?php if ($zqLine['pallets'] > 0) { ?>· est. <?php echo (int)$zqLine['pallets']; ?> pallet<?php echo $zqLine['pallets'] === 1 ? '' : 's'; ?><?php } ?>
+<?php if (!empty($zqLine['pallet_rider'])) { ?>· rides main pallet(s)<?php } elseif ($zqLine['pallets'] > 0) { ?>· est. <?php echo (int)$zqLine['pallets']; ?> pallet<?php echo $zqLine['pallets'] === 1 ? '' : 's'; ?><?php } ?>
 <?php } ?>
 <br><small>Changed items or quantities above? The panel rates the lines as
 they are on this page right now — no need to save first.</small></small></p>
@@ -1907,13 +2210,15 @@ foreach ($zqDefaults['origins'] as $zqOrigin) {
     . ', ' . $zqOriginState . ' ' . $zqOriginZip, ', ')); ?>.
 Every vendor location stored in Elite is listed, grouped by vendor —
 a location that is not listed needs adding in Elite settings first.</small>
+<?php if (($zqDefaults['origin_auto'] ?? '') !== '') { ?>
+<small class="zq-origin-auto"><?php echo zq_e($zqDefaults['origin_auto']); ?></small>
+<?php } ?>
 <div id="zq-rate-origin-custom"<?php echo $zqOriginMatched ? ' style="display:none"' : ''; ?>>
 <label>Ships-from town</label>
 <input type="text" name="zq_rate_origin_city" id="zq-rate-origin-city" class="form-control"
  value="<?php echo zq_e($zqOriginCity); ?>">
 <label>Ships-from state</label>
-<input type="text" name="zq_rate_origin_state" id="zq-rate-origin-state" class="form-control"
- maxlength="2" value="<?php echo zq_e($zqOriginState); ?>">
+<?php echo zq_state_select('zq_rate_origin_state', $zqOriginState, 'zq-rate-origin-state'); ?>
 <label>Ships-from ZIP</label>
 <input type="text" name="zq_rate_origin_zip" id="zq-rate-origin-zip" class="form-control"
  value="<?php echo zq_e($zqOriginZip); ?>">
@@ -1921,18 +2226,43 @@ a location that is not listed needs adding in Elite settings first.</small>
 <input type="hidden" name="zq_rate_origin_label" id="zq-rate-origin-label"
  value="<?php echo zq_e($zqDefaults['origin_label']); ?>">
 </div>
+<div><label>Destination address from</label>
+<select name="zq_rate_dest_source" id="zq-dest-source" class="form-control">
+<option value="questionnaire"<?php echo ($zqDefaults['dest_source'] ?? '') === 'questionnaire' ? ' selected' : ''; ?>>Customer questionnaire (town / ZIP they typed)</option>
+<?php foreach (($zqDefaults['customer_addresses'] ?? []) as $zqAddr) { ?>
+<option value="account:<?php echo (int)$zqAddr['id']; ?>"
+ data-address="<?php echo zq_e($zqAddr['address']); ?>"
+ data-city="<?php echo zq_e($zqAddr['city']); ?>"
+ data-state="<?php echo zq_e($zqAddr['state']); ?>"
+ data-zip="<?php echo zq_e($zqAddr['zip']); ?>"
+<?php echo ($zqDefaults['dest_source'] ?? '') === 'account:' . (int)$zqAddr['id'] ? ' selected' : ''; ?>>Customer account: <?php echo zq_e(trim($zqAddr['label'] . ' — ' . $zqAddr['address'] . ', ' . $zqAddr['city'] . ', ' . $zqAddr['state'] . ' ' . $zqAddr['zip'], ' —,')); ?></option>
+<?php } ?>
+<option value="manual"<?php echo ($zqDefaults['dest_source'] ?? '') === 'manual' ? ' selected' : ''; ?>>Type it manually below</option>
+</select>
+<small>State fills in from the ZIP automatically — check town, state and ZIP
+match before rating. A mismatch stops rating and saving.</small></div>
 <div><label>Destination town</label>
-<input type="text" name="zq_rate_dest_city" class="form-control"
+<input type="text" name="zq_rate_dest_city" id="zq-dest-city" class="form-control"
  value="<?php echo zq_e($zqDefaults['dest_city']); ?>" placeholder="From the questionnaire"></div>
 <div><label>Destination state</label>
-<input type="text" name="zq_rate_dest_state" class="form-control" maxlength="2"
- value="<?php echo zq_e($zqDefaults['dest_state']); ?>" placeholder="FL"></div>
+<?php echo zq_state_select('zq_rate_dest_state', $zqDefaults['dest_state'], 'zq-dest-state'); ?></div>
 <div><label>Destination ZIP</label>
-<input type="text" name="zq_rate_dest_zip" class="form-control"
- value="<?php echo zq_e($zqDefaults['dest_zip']); ?>" placeholder="From the questionnaire"></div>
+<input type="text" name="zq_rate_dest_zip" id="zq-dest-zip" class="form-control"
+ inputmode="numeric" autocomplete="postal-code"
+ value="<?php echo zq_e($zqDefaults['dest_zip']); ?>" placeholder="From the questionnaire">
+<small id="zq-dest-zip-hint" aria-live="polite"></small></div>
 <div><label>Destination street address (optional, helps classification)</label>
-<input type="text" name="zq_rate_dest_address" class="form-control"
+<input type="text" name="zq_rate_dest_address" id="zq-dest-address" class="form-control"
  value="<?php echo zq_e($zqDefaults['dest_address']); ?>"></div>
+<div><label>Tax choice</label>
+<select name="zq_tax_choice" id="zq-tax-choice" class="form-control"
+ data-home-state="<?php echo zq_e($zqDefaults['home_state'] ?? ''); ?>">
+<option value="auto"<?php echo ($zqDefaults['tax_choice'] ?? 'auto') === 'auto' ? ' selected' : ''; ?>>Auto from destination state<?php echo ($zqDefaults['home_state'] ?? '') !== '' ? ' (' . zq_e($zqDefaults['home_state']) . ' = tax, out of state = exempt)' : ''; ?></option>
+<option value="charge"<?php echo ($zqDefaults['tax_choice'] ?? '') === 'charge' ? ' selected' : ''; ?>>Charge tax</option>
+<option value="exempt"<?php echo ($zqDefaults['tax_choice'] ?? '') === 'exempt' ? ' selected' : ''; ?>>Tax exempt</option>
+</select>
+<small id="zq-tax-choice-note" aria-live="polite"><?php echo zq_e($zqDefaults['tax_note'] ?? ''); ?>
+Freight/shipping is not taxed unless Settings say so.</small></div>
 <div><label>Destination type</label>
 <select name="zq_rate_destination_type" id="zq-rate-destination-type" class="form-control">
 <?php foreach (['Residence', 'Commercial - With Dock', 'Commercial - No Dock',
@@ -1942,26 +2272,27 @@ a location that is not listed needs adding in Elite settings first.</small>
 <small id="zq-rate-destination-hint"></small></div>
 <div><label>Total weight (lb)</label>
 <input type="number" name="zq_rate_total_weight" step="any" min="0" class="form-control"
- value="<?php echo $zqDefaults['total_weight'] > 0 ? zq_e(ZenxQuoteManager::qty($zqDefaults['total_weight'])) : ''; ?>"></div>
+ value="<?php echo $zqDefaults['total_weight'] > 0 ? zq_e(ZenxQuoteManager::qtyInput($zqDefaults['total_weight'])) : ''; ?>"></div>
 <div data-zq-show="ship_parcel"><label>Packages</label>
 <input type="number" name="zq_rate_package_count" step="1" min="1" class="form-control"
  value="<?php echo (int)$zqDefaults['package_count']; ?>">
 <small>Cartons ship as their own packages by default.</small></div>
 <div data-zq-show="ship_freight"><label>Pallets</label>
 <input type="number" name="zq_rate_pallet_count" step="1" min="1" class="form-control"
- value="<?php echo (int)$zqDefaults['pallets']; ?>"></div>
+ value="<?php echo (int)$zqDefaults['pallets']; ?>">
+<?php if (($zqDefaults['pallet_note'] ?? '') !== '') { ?><small><?php echo zq_e($zqDefaults['pallet_note']); ?>. Light lines ride the main pallet(s) — no extra pallet. Change the count only if the vendor packs it differently.</small><?php } ?></div>
 <div><label id="zq-rate-dims-label">Package size L x W x H (in)</label>
 <div class="zq-rate-dims">
 <input type="number" name="zq_rate_pkg_length" id="zq-rate-pkg-length" step="any" min="0"
- class="form-control" value="<?php echo $zqDefaults['dims'][0] > 0 ? zq_e(ZenxQuoteManager::qty($zqDefaults['dims'][0])) : ''; ?>"
+ class="form-control" value="<?php echo $zqDefaults['dims'][0] > 0 ? zq_e(ZenxQuoteManager::qtyInput($zqDefaults['dims'][0])) : ''; ?>"
  data-parcel="<?php echo zq_e($zqDefaults['dims'][0]); ?>"
  data-freight="<?php echo zq_e($zqDefaults['pallet_dims'][0]); ?>">
 <input type="number" name="zq_rate_pkg_width" id="zq-rate-pkg-width" step="any" min="0"
- class="form-control" value="<?php echo $zqDefaults['dims'][1] > 0 ? zq_e(ZenxQuoteManager::qty($zqDefaults['dims'][1])) : ''; ?>"
+ class="form-control" value="<?php echo $zqDefaults['dims'][1] > 0 ? zq_e(ZenxQuoteManager::qtyInput($zqDefaults['dims'][1])) : ''; ?>"
  data-parcel="<?php echo zq_e($zqDefaults['dims'][1]); ?>"
  data-freight="<?php echo zq_e($zqDefaults['pallet_dims'][1]); ?>">
 <input type="number" name="zq_rate_pkg_height" id="zq-rate-pkg-height" step="any" min="0"
- class="form-control" value="<?php echo $zqDefaults['dims'][2] > 0 ? zq_e(ZenxQuoteManager::qty($zqDefaults['dims'][2])) : ''; ?>"
+ class="form-control" value="<?php echo $zqDefaults['dims'][2] > 0 ? zq_e(ZenxQuoteManager::qtyInput($zqDefaults['dims'][2])) : ''; ?>"
  data-parcel="<?php echo zq_e($zqDefaults['dims'][2]); ?>"
  data-freight="<?php echo zq_e($zqDefaults['pallet_dims'][2]); ?>">
 </div></div>
@@ -1978,6 +2309,7 @@ a location that is not listed needs adding in Elite settings first.</small>
 <input type="text" name="zq_rate_freight_class" class="form-control"
  value="<?php echo zq_e($zqDefaults['freight_class']); ?>"></div>
 </div>
+<p class="zq-route-summary" id="zq-route-summary" aria-live="polite"></p>
 <p style="margin-top:14px" class="zq-noprint">
 <button type="button" class="btn btn-primary" id="zq-rate-button"<?php echo $zqEliteOk ? '' : ' disabled'; ?>>Get rates</button>
 <small id="zq-rate-status"></small></p>
@@ -1992,19 +2324,22 @@ a location that is not listed needs adding in Elite settings first.</small>
 <?php
 $editRows = $detailItems;
 for ($i = 0; $i < 3; $i++) $editRows[] = ['products_id' => 0, 'products_name' => '', 'products_model' => '', 'qty' => 1, 'unit_price' => '', 'area_sqft' => 0, 'coverage_sqft' => 0, 'waste_percent' => 0, 'unit_basis' => 'each', 'attributes' => '', 'note' => '', 'taxable' => 1];
-foreach ($editRows as $rowIdx => $it) { ?>
-<tr>
+foreach ($editRows as $rowIdx => $it) {
+$zqWeightParts = ZenxQuoteManager::lineWeightParts($it,
+    (int)$it['products_id'] > 0
+        ? ZenxQuoteManager::productRow((int)$it['products_id']) : null); ?>
+<tr data-zq-carton-lb="<?php echo zq_e($zqWeightParts['carton_lb']); ?>" data-zq-per-sqft-lb="<?php echo zq_e($zqWeightParts['per_sqft_lb']); ?>" data-zq-each-lb="<?php echo zq_e($zqWeightParts['each_lb']); ?>" data-zq-coverage-fallback="<?php echo zq_e($zqWeightParts['coverage_fallback']); ?>">
 <td><input type="text" name="line_name[]" class="form-control" autocomplete="off" placeholder="Start typing to search…" value="<?php echo zq_e($it['products_name']); ?>">
 <input type="hidden" name="line_products_id[]" value="<?php echo (int)$it['products_id']; ?>">
 <input type="hidden" name="line_attributes[]" value="<?php echo zq_e($it['attributes'] ?? ''); ?>">
 <small class="zq-line-link"><?php echo (int)$it['products_id'] > 0 ? 'Catalog #' . (int)$it['products_id'] : ''; ?></small></td>
 <td><input type="text" name="line_model[]" class="form-control" autocomplete="off" placeholder="…or by model" value="<?php echo zq_e($it['products_model']); ?>">
 <label style="font-weight:normal"><input type="checkbox" name="line_resolve[<?php echo $rowIdx; ?>]" value="1"> link by model</label></td>
-<td><input type="number" name="line_qty[]" step="any" min="0" class="form-control" value="<?php echo zq_e(ZenxQuoteManager::qty($it['qty'])); ?>">
+<td><input type="number" name="line_qty[]" step="any" min="0" class="form-control" value="<?php echo zq_e(ZenxQuoteManager::qtyInput($it['qty'])); ?>">
 <?php if (($it['unit_basis'] ?? 'each') === 'carton') { ?><small>cartons</small><?php } elseif (($it['unit_basis'] ?? 'each') === 'sqft') { ?><small>sq ft</small><?php } ?></td>
-<td><input type="number" name="line_area[]" step="any" min="0" class="form-control" value="<?php echo ($it['area_sqft'] ?? 0) > 0 ? zq_e(ZenxQuoteManager::qty($it['area_sqft'])) : ''; ?>" placeholder="sq ft"></td>
-<td><input type="number" name="line_coverage[]" step="any" min="0" class="form-control" value="<?php echo ($it['coverage_sqft'] ?? 0) > 0 ? zq_e(ZenxQuoteManager::qty($it['coverage_sqft'])) : ''; ?>" placeholder="sq ft/carton"></td>
-<td><input type="number" name="line_waste[]" step="any" min="0" max="50" class="form-control" value="<?php echo zq_e(ZenxQuoteManager::qty($it['waste_percent'] ?? 0)); ?>">
+<td><input type="number" name="line_area[]" step="any" min="0" class="form-control" value="<?php echo ($it['area_sqft'] ?? 0) > 0 ? zq_e(ZenxQuoteManager::qtyInput($it['area_sqft'])) : ''; ?>" placeholder="sq ft"></td>
+<td><input type="number" name="line_coverage[]" step="any" min="0" class="form-control" value="<?php echo ($it['coverage_sqft'] ?? 0) > 0 ? zq_e(ZenxQuoteManager::qtyInput($it['coverage_sqft'])) : ''; ?>" placeholder="sq ft/carton"></td>
+<td><input type="number" name="line_waste[]" step="any" min="0" max="50" class="form-control" value="<?php echo zq_e(ZenxQuoteManager::qtyInput($it['waste_percent'] ?? 0)); ?>">
 <input type="hidden" name="line_unit_basis[]" value="<?php echo zq_e($it['unit_basis'] ?? 'each'); ?>"></td>
 <td><input type="number" name="line_price[]" step="any" min="0" class="form-control" value="<?php echo zq_e($it['unit_price']); ?>">
 <?php if (($it['unit_basis'] ?? 'each') === 'carton') { ?><small>per carton</small><?php } ?></td>
@@ -2016,6 +2351,8 @@ foreach ($editRows as $rowIdx => $it) { ?>
 </tbody></table>
 </div>
 <p class="zq-noprint"><button type="button" class="btn btn-default zq-add-item">+ Add another item</button></p>
+<?php $zqQtyTotalsText = ZenxQuoteManager::quantityTotalsText($detailItems, true); ?>
+<p class="zq-qty-totals" aria-live="polite"<?php echo $zqQtyTotalsText === '' ? ' style="display:none"' : ''; ?>><?php echo zq_e($zqQtyTotalsText); ?></p>
 <p><small>Start typing in <strong>Item</strong> or <strong>Model</strong> on any row and pick from the
 catalog list that drops down — name, model, unit price (per carton / per sq ft where that applies),
 coverage and the product link fill in, and the row then rates for parcel/freight with the product's
@@ -2027,8 +2364,10 @@ Flooring lines carry the customer's square feet, coverage and waste; qty is whol
 <input type="hidden" name="line_taxable_present" value="1">
 <div class="grid">
 <?php zq_tax_controls($q, $t, ZenxQuoteManager::taxEditableStatus((string)$q['status'])); ?>
-<div><label>Discount</label><input type="number" name="discount_amount" step="any" min="0" class="form-control" value="<?php echo zq_e($q['discount_amount']); ?>"></div>
-<div><label>Deposit % (staff selectable; 0 = full due)</label><input type="number" name="deposit_percent" step="any" min="0" max="100" class="form-control" value="<?php echo zq_e(ZenxQuoteManager::qty($t['deposit_percent'])); ?>">
+<div><label>Discount % off subtotal</label><input type="number" name="discount_percent" step="any" min="0" max="100" class="form-control" value="" placeholder="e.g. 5">
+<label style="margin-top:8px">Discount ($ amount)</label><input type="number" name="discount_amount" step="any" min="0" class="form-control" value="<?php echo zq_e($q['discount_amount']); ?>">
+<small>Type a % (5 = 5% off the lines subtotal; shipping/tax not discounted) and the $ amount fills in. Or type the $ amount directly and leave % blank. This is the discount — Deposit % beside it is how much is due now.</small></div>
+<div><label>Deposit % (staff selectable; 0 = full due)</label><input type="number" name="deposit_percent" step="any" min="0" max="100" class="form-control" value="<?php echo zq_e(ZenxQuoteManager::qtyInput($t['deposit_percent'])); ?>">
 <label style="font-weight:normal"><input type="checkbox" name="deposit_override" value="1"<?php echo !empty($q['deposit_override']) ? ' checked' : ''; ?>> Override automatic terms with this %</label>
 <small>Automatic: materials only = paid in full; installation = deposit %, balance on completion; not sure = this %.</small></div>
 <div><label>How will they be paying? (customer picks on the quote page; preset here if known)</label>
@@ -2051,11 +2390,108 @@ Flooring lines carry the customer's square feet, coverage and waste; qty is whol
 <textarea name="admin_notes" class="form-control" rows="3"><?php echo zq_e($q['admin_notes']); ?></textarea>
 <p style="margin-top:14px" class="zq-noprint">
 <button type="submit" class="btn btn-default" formaction="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES, 'action=save&quote_id=' . (int)$q['quote_id'])); ?>">Save</button>
+<button type="submit" class="btn btn-default" formaction="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES, 'action=preview&quote_id=' . (int)$q['quote_id'])); ?>">Preview email</button>
 <button type="submit" class="btn btn-primary" formaction="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES, 'action=send&quote_id=' . (int)$q['quote_id'])); ?>">Save &amp; send quote</button>
 <button type="submit" class="btn btn-default" formaction="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES, 'action=revise&quote_id=' . (int)$q['quote_id'])); ?>">Revise (save version) &amp; resend</button>
 </p>
 </div>
 </form>
+
+<?php $zqBarrier = ZenxQuoteManager::barrierInfo($q, $detailItems);
+if ($zqBarrier['applicable']) { ?>
+<div class="card"><h3>Vapor barrier — <?php echo zq_e($zqBarrier['label']); ?></h3>
+<p>Click-lock flooring on this quote: <strong><?php echo zq_e(ZenxQuoteManager::qty($zqBarrier['flooring_sqft'])); ?> sq ft</strong>.
+Over concrete the manufacturer generally requires/recommends a 6-mil vapor barrier under the flooring
+(manufacturer/warranty instruction, not a building-code claim for a sheet over an existing slab);
+over wood/other subfloor none is needed. The customer sees this choice on the quote page and must
+choose before accepting<?php echo ZenxQuoteManager::barrierRequireChoice() ? '' : ' (require-choice is off in Settings)'; ?>.
+You can also record it here on their behalf.</p>
+<p><strong>Status:</strong>
+<?php if ($zqBarrier['has_barrier_line']) { ?>
+<span class="badge">Included: <?php echo zq_e(ZenxQuoteManager::qty($zqBarrier['barrier_qty'])); ?> x
+<?php echo zq_e(ZenxQuoteManager::money($zqBarrier['barrier_qty'] > 0 ? $zqBarrier['barrier_amount'] / $zqBarrier['barrier_qty'] : 0)); ?>
+= <?php echo zq_e(ZenxQuoteManager::money($zqBarrier['barrier_amount'])); ?></span>
+<?php } elseif ($zqBarrier['choice'] === 'already_have') { ?><span class="badge">Customer already has a barrier</span>
+<?php } elseif ($zqBarrier['choice'] === 'opt_out') { ?><span class="badge">Customer opted out (acknowledged)</span>
+<?php } elseif ($zqBarrier['choice'] === 'not_needed' && $zqBarrier['satisfied']) { ?><span class="badge">Not needed — non-concrete subfloor</span>
+<?php } else { ?><span class="badge zq-badge-followup">Choice needed before accept</span><?php } ?>
+<?php if ($zqBarrier['subfloor'] !== '') { ?> &middot; Subfloor: <strong><?php echo zq_e(ZenxQuoteManager::barrierSubfloors()[$zqBarrier['subfloor']] ?? $zqBarrier['subfloor']); ?></strong><?php } ?>
+<?php if ($zqBarrier['install_state'] !== '') { ?> &middot; Install state: <strong><?php echo zq_e($zqBarrier['install_state']); ?></strong><?php echo $zqBarrier['high_moisture'] ? ' (high-moisture wording)' : ''; ?><?php } ?>
+<?php if (!empty($zqBarrier['ack_at']) && $zqBarrier['ack_at'] !== '0000-00-00 00:00:00') { ?>
+&middot; Recorded <?php echo zq_e(date('M j, Y g:i A', strtotime($zqBarrier['ack_at']))); ?>
+by <?php echo zq_e($zqBarrier['ack_by'] !== '' ? $zqBarrier['ack_by'] : 'customer'); ?><?php } ?>
+<?php if ($zqBarrier['freight_review']) { ?>
+<br><span class="badge zq-badge-urgent">Freight re-rate needed</span>
+Shipping/freight was priced without this barrier change (about <?php echo zq_e(ZenxQuoteManager::qty($zqBarrier['weight_lb'])); ?> lb).
+Re-rate in Fulfillment &amp; shipping above (the barrier line rates with its catalog weight), save, then clear the flag.
+<?php } ?></p>
+<?php if ($zqBarrier['ack_text'] !== '') { ?><p><small><?php echo zq_e($zqBarrier['ack_text']); ?></small></p><?php } ?>
+<?php if ($zqBarrier['can_add'] && !$zqBarrier['has_barrier_line']) { ?>
+<p>Add would be: <strong><?php echo (int)$zqBarrier['needed_qty']; ?> roll<?php echo $zqBarrier['needed_qty'] === 1 ? '' : 's'; ?>
+(<?php echo zq_e(ZenxQuoteManager::qty($zqBarrier['coverage'])); ?> sq ft/roll) x
+<?php echo zq_e(ZenxQuoteManager::money($zqBarrier['unit_price'])); ?> =
+<?php echo zq_e(ZenxQuoteManager::money($zqBarrier['add_amount'])); ?></strong><?php
+if ($zqBarrier['add_tax'] > 0) { ?> plus <?php echo zq_e(ZenxQuoteManager::money($zqBarrier['add_tax'])); ?> tax<?php }
+elseif (!empty($q['tax_exempt'])) { ?>, no tax (tax exempt)<?php } ?>,
+about <?php echo zq_e(ZenxQuoteManager::qty($zqBarrier['weight_lb'])); ?> lb.
+Catalog product: <?php echo zq_e($zqBarrier['product']['products_name'] ?? ''); ?>
+(<?php echo zq_e($zqBarrier['product']['products_model'] ?? ''); ?>).</p>
+<?php } ?>
+<?php if (!in_array($q['status'], ['converted', 'declined', 'cancelled', 'expired'], true)) { ?>
+<?php echo zen_draw_form('zq_barrier', FILENAME_ZENX_QUOTES, 'action=barrier&quote_id=' . (int)$q['quote_id'], 'post');
+echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']);
+echo zen_draw_hidden_field('quote_id', (int)$q['quote_id']); ?>
+<div class="grid">
+<div><label>Install subfloor</label>
+<select name="barrier_subfloor" class="form-control">
+<option value="">Choose…</option>
+<?php foreach (ZenxQuoteManager::barrierSubfloors() as $zqSubKey => $zqSubLabel) { ?>
+<option value="<?php echo zq_e($zqSubKey); ?>"<?php echo $zqBarrier['subfloor'] === $zqSubKey ? ' selected' : ''; ?>><?php echo zq_e($zqSubLabel); ?></option>
+<?php } ?></select></div>
+<div><label>Install state</label>
+<?php echo zq_state_select('barrier_install_state', $zqBarrier['install_state']); ?></div>
+<div><label style="font-weight:normal"><input type="checkbox" name="barrier_ack" value="1">
+Customer confirmed the acknowledgment (already has a barrier / opt out)</label></div>
+</div>
+<p style="margin-top:10px" class="zq-noprint">
+<?php if ($zqBarrier['can_add'] && !$zqBarrier['has_barrier_line']) { ?>
+<button type="submit" name="barrier_choice" value="add" class="btn btn-primary">Add <?php echo zq_e($zqBarrier['label']); ?> (<?php echo (int)$zqBarrier['needed_qty']; ?> rolls, <?php echo zq_e(ZenxQuoteManager::money($zqBarrier['add_amount'])); ?>)</button>
+<?php } ?>
+<?php if ($zqBarrier['has_barrier_line']) { ?>
+<button type="submit" name="barrier_choice" value="remove" class="btn btn-default">Remove barrier line</button>
+<?php } ?>
+<button type="submit" name="barrier_choice" value="already_have" class="btn btn-default">Record: already has barrier</button>
+<button type="submit" name="barrier_choice" value="opt_out" class="btn btn-default">Record: opt out</button>
+<button type="submit" name="barrier_choice" value="not_needed" class="btn btn-default">Record: not needed (wood/other)</button>
+<button type="submit" name="barrier_choice" value="save_context" class="btn btn-default">Save subfloor/state only</button>
+<?php if ($zqBarrier['freight_review']) { ?>
+<button type="submit" name="barrier_choice" value="clear_freight" class="btn btn-default">Freight re-rated — clear flag</button>
+<?php } ?>
+</p>
+<p><small>Save the quote first if you just changed items/prices — quantities here use the saved lines.
+Adding/removing after the quote was sent flags shipping/freight for re-rate instead of silently
+keeping the old freight as final.</small></p>
+</form>
+<?php } ?>
+</div>
+
+<?php } ?>
+<div class="card zq-noprint"><h3>Payment forms</h3>
+<p>Customer said how they are paying? Send the matching authorization form as a PDF
+attachment. You preview the exact email first and confirm before anything sends.
+The email lays out every choice with clear totals: the attached form,
+<?php if (ZenxQuoteManager::zellePayTo() !== '') { ?>Zelle (no service fee, with a
+bank daily-limit warning and check as the alternative), <?php } ?>or the quote pay
+link by card/PayPal (service fee included in that total).</p>
+<p>
+<a class="btn btn-primary" href="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES, 'action=payment_form&kind=check&quote_id=' . (int)$q['quote_id'])); ?>">Send check form&hellip;</a>
+<a class="btn btn-default" href="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES, 'action=payment_form&kind=credit_card&quote_id=' . (int)$q['quote_id'])); ?>">Send credit card form&hellip;</a>
+</p>
+<p><small>Check: <?php echo zq_e($t['terms_label']); ?> <strong><?php echo zq_e(ZenxQuoteManager::money($t['due_now'])); ?></strong> (no service fee)
+<?php if (ZenxQuoteManager::zellePayTo() !== '') { ?>&middot; Zelle: <strong><?php echo zq_e(ZenxQuoteManager::money($t['due_now'])); ?></strong> (no service fee)<?php } ?>
+&middot; Card/PayPal: <strong><?php echo zq_e(ZenxQuoteManager::money($t['due_now_with_fee'])); ?></strong><?php if ($t['fee_percent'] > 0) { ?> (includes <?php echo zq_e(ZenxQuoteManager::qty($t['fee_percent'])); ?>% service fee)<?php } ?>.
+Save the quote first if you just changed prices — the form uses the saved totals.</small></p>
+</div>
 
 <div class="card zq-noprint"><h3>Reminders &amp; follow-up</h3>
 <?php $zqFollow = ZenxQuoteManager::followUpInfo($q);
@@ -2330,6 +2766,196 @@ through the pay link goes through normal checkout instead.</small></p>
     syncDestination(false);
   }
 
+
+  /* Destination address/state/tax choices (v1.2.15): state from
+     ZIP, address picker, route summary, tax-choice sync, and
+     client validation mirroring the server (ZIP/state mismatch
+     never rates or saves). */
+  var zqZipRanges = [[6,9,'PR'],[10,27,'MA'],[28,29,'RI'],[30,38,'NH'],
+    [39,49,'ME'],[50,59,'VT'],[60,69,'CT'],[70,89,'NJ'],[100,149,'NY'],
+    [150,196,'PA'],[197,199,'DE'],[200,205,'DC'],[206,219,'MD'],
+    [220,246,'VA'],[247,268,'WV'],[270,289,'NC'],[290,299,'SC'],
+    [300,319,'GA'],[320,349,'FL'],[350,369,'AL'],[370,385,'TN'],
+    [386,397,'MS'],[398,399,'GA'],[400,427,'KY'],[430,458,'OH'],
+    [460,479,'IN'],[480,499,'MI'],[500,528,'IA'],[530,549,'WI'],
+    [550,567,'MN'],[570,577,'SD'],[580,588,'ND'],[590,599,'MT'],
+    [600,629,'IL'],[630,658,'MO'],[660,679,'KS'],[680,693,'NE'],
+    [700,714,'LA'],[716,729,'AR'],[730,749,'OK'],[750,799,'TX'],
+    [800,816,'CO'],[820,831,'WY'],[832,838,'ID'],[840,847,'UT'],
+    [850,865,'AZ'],[870,884,'NM'],[885,885,'TX'],[889,898,'NV'],
+    [900,961,'CA'],[967,968,'HI'],[970,979,'OR'],[980,994,'WA'],
+    [995,999,'AK']];
+  function zqStateForZip(zip) {
+    var m = /^(\d{3})\d{2}(-\d{4})?$/.exec(String(zip || '').trim());
+    if (!m) return '';
+    var p = parseInt(m[1], 10);
+    for (var i = 0; i < zqZipRanges.length; i++) {
+      if (p >= zqZipRanges[i][0] && p <= zqZipRanges[i][1]) return zqZipRanges[i][2];
+    }
+    return '';
+  }
+  var destSource = document.getElementById('zq-dest-source');
+  var destCity = document.getElementById('zq-dest-city');
+  var destState = document.getElementById('zq-dest-state');
+  var destZip = document.getElementById('zq-dest-zip');
+  var destAddress = document.getElementById('zq-dest-address');
+  var destHint = document.getElementById('zq-dest-zip-hint');
+  var taxChoice = document.getElementById('zq-tax-choice');
+  var taxChoiceNote = document.getElementById('zq-tax-choice-note');
+  var routeSummary = document.getElementById('zq-route-summary');
+  function zqDestError() {
+    if (!destCity || !destState || !destZip) return '';
+    if (!destCity.value.trim()) return 'Destination town is required.';
+    if (!destState.value) return 'Destination state: choose a state from the list.';
+    if (!/^\d{5}(-\d{4})?$/.test(destZip.value.trim())) {
+      return 'Destination ZIP must be a 5-digit ZIP code.';
+    }
+    var zs = zqStateForZip(destZip.value);
+    if (zs && zs !== destState.value) {
+      return 'Destination ZIP ' + destZip.value.trim() + ' is in ' + zs
+        + ', not ' + destState.value + ' — fix the state (or the ZIP) first.';
+    }
+    return '';
+  }
+  function zqSyncTaxChoice() {
+    if (!taxChoice) return;
+    var home = taxChoice.getAttribute('data-home-state') || '';
+    var dest = destState ? destState.value : '';
+    var exempt = null, note = '';
+    if (taxChoice.value === 'exempt') { exempt = true; note = 'Tax exempt (staff choice).'; }
+    else if (taxChoice.value === 'charge') { exempt = false; note = 'Charge tax (staff choice).'; }
+    else if (home && dest) {
+      exempt = dest !== home;
+      note = exempt
+        ? 'Auto: destination ' + dest + ' is out of state (' + home + ' tax) — tax exempt.'
+        : 'Auto: destination is in ' + home + ' — charge tax.';
+    } else {
+      note = 'Auto: pick a destination state to decide tax'
+        + (home ? '.' : ' (set the shop tax state in Settings first).');
+    }
+    if (taxChoiceNote) {
+      taxChoiceNote.textContent = note
+        + ' Freight/shipping is not taxed unless Settings say so.';
+    }
+    if (exempt !== null) {
+      var field = document.querySelector('[data-zq-tax] [name="tax_exempt"]');
+      if (field && field.value !== (exempt ? '1' : '0')) {
+        field.value = exempt ? '1' : '0';
+        if (window.zqTaxRecalcAll) window.zqTaxRecalcAll();
+      }
+    }
+  }
+  function zqSyncRoute() {
+    if (!routeSummary) return;
+    var oc = document.getElementById('zq-rate-origin-city');
+    var os = document.getElementById('zq-rate-origin-state');
+    var oz = document.getElementById('zq-rate-origin-zip');
+    var ol = document.getElementById('zq-rate-origin-label');
+    var carrier = document.getElementById('zq-shipping-carrier');
+    var origin = [ol && ol.value ? ol.value : 'Ships from',
+      [oc ? oc.value : '', os ? os.value : '', oz ? oz.value : '']
+        .filter(Boolean).join(' ')].filter(Boolean).join(' — ');
+    var dest = [destCity ? destCity.value : '', destState ? destState.value : '',
+      destZip ? destZip.value : ''].filter(Boolean).join(' ');
+    var typeLabel = destType && destType.selectedOptions[0]
+      ? destType.selectedOptions[0].textContent : '';
+    routeSummary.textContent = 'Route: ' + origin + ' → ' + (dest || 'destination?')
+      + (typeLabel ? ' · ' + typeLabel : '')
+      + (liftgate && liftgate.checked && select.value === 'ship_freight'
+          ? ' · Liftgate' : '')
+      + (carrier && carrier.value ? ' · Carrier: ' + carrier.value : ' · Carrier: pick a rate below');
+    var err = zqDestError();
+    if (destHint) destHint.textContent = err;
+  }
+  function zqSyncDest(fromZip) {
+    if (fromZip && destZip && destState) {
+      var zs = zqStateForZip(destZip.value);
+      if (zs) destState.value = zs;
+    }
+    zqSyncTaxChoice();
+    zqSyncRoute();
+  }
+  if (destSource) {
+    destSource.addEventListener('change', function () {
+      var opt = destSource.selectedOptions[0];
+      if (opt && opt.getAttribute('data-zip') !== null
+          && destSource.value.indexOf('account:') === 0) {
+        if (destAddress) destAddress.value = opt.getAttribute('data-address') || '';
+        if (destCity) destCity.value = opt.getAttribute('data-city') || '';
+        if (destState) destState.value = opt.getAttribute('data-state') || '';
+        if (destZip) destZip.value = opt.getAttribute('data-zip') || '';
+      }
+      zqSyncDest(false);
+    });
+  }
+  [destCity, destState, destAddress].forEach(function (el) {
+    if (el) el.addEventListener('input', function () { zqSyncDest(false); });
+    if (el) el.addEventListener('change', function () { zqSyncDest(false); });
+  });
+  if (destZip) {
+    destZip.addEventListener('input', function () { zqSyncDest(true); });
+    destZip.addEventListener('change', function () { zqSyncDest(true); });
+  }
+  if (taxChoice) taxChoice.addEventListener('change', zqSyncTaxChoice);
+  ['zq-rate-origin-city','zq-rate-origin-state','zq-rate-origin-zip',
+   'zq-shipping-carrier'].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) { el.addEventListener('input', zqSyncRoute);
+              el.addEventListener('change', zqSyncRoute); }
+  });
+  if (picker) picker.addEventListener('change', function () {
+    setTimeout(zqSyncRoute, 0);
+  });
+  if (destType) destType.addEventListener('change', zqSyncRoute);
+  if (liftgate) liftgate.addEventListener('change', zqSyncRoute);
+  select.addEventListener('change', zqSyncRoute);
+  /* Tax Exempt button / typed tax keep the Tax choice in step. */
+  var exemptBtn = document.querySelector('[data-zq-tax] .zq-tax-exempt-btn');
+  if (exemptBtn && taxChoice) {
+    exemptBtn.addEventListener('click', function () {
+      setTimeout(function () {
+        var field = document.querySelector('[data-zq-tax] [name="tax_exempt"]');
+        taxChoice.value = field && field.value === '1' ? 'exempt' : 'charge';
+        zqSyncTaxChoice();
+      }, 0);
+    });
+  }
+  var taxAmount = document.querySelector('[data-zq-tax] .zq-tax-amount');
+  if (taxAmount && taxChoice) {
+    taxAmount.addEventListener('input', function () {
+      if (taxChoice.value === 'exempt') taxChoice.value = 'charge';
+    });
+  }
+  /* Validate before rating and before save/send. */
+  var rateBtnGuard = document.getElementById('zq-rate-button');
+  if (rateBtnGuard) {
+    rateBtnGuard.addEventListener('click', function (e) {
+      var err = zqDestError();
+      if (err) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        var st = document.getElementById('zq-rate-status');
+        if (st) st.textContent = err;
+        if (destHint) destHint.textContent = err;
+      }
+    });
+  }
+  var detailForm = select.closest('form');
+  if (detailForm) {
+    detailForm.addEventListener('submit', function (e) {
+      if (select.value !== 'ship_parcel' && select.value !== 'ship_freight') return;
+      var err = zqDestError();
+      if (err) {
+        e.preventDefault();
+        if (destHint) destHint.textContent = err;
+        alert(err + ' Quote not saved.');
+        if (destZip) destZip.focus();
+      }
+    });
+  }
+  zqSyncDest(false);
+  /* Tax box script loads after this one; sync once it exists. */
+  setTimeout(zqSyncTaxChoice, 0);
+
   var button = document.getElementById('zq-rate-button');
   var results = document.getElementById('zq-rate-results');
   var status = document.getElementById('zq-rate-status');
@@ -2363,8 +2989,9 @@ through the pay link goes through normal checkout instead.</small></p>
       status.textContent = '';
       if (data.summary && data.summary.source) {
         var summary = data.summary;
-        var line = 'Rated ' + summary.total_weight + ' lb from '
-          + summary.origin + ' to ' + summary.dest + ' via ' + summary.source
+        var line = 'Rated ' + summary.total_weight + ' lb · '
+          + (summary.route || (summary.origin + ' → ' + summary.dest))
+          + ' via ' + summary.source
           + (summary.package_count ? ' · ' + summary.package_count + ' package(s)' : '')
           + (summary.pallet_count ? ' · ' + summary.pallet_count + ' pallet(s)' : '')
           + '. Quote only — nothing booked.';
@@ -2419,6 +3046,7 @@ through the pay link goes through normal checkout instead.</small></p>
           row.classList.add('zq-rate-picked');
           status.textContent = 'Filled in above — check it, then Save the quote. '
             + 'The amount stays editable by hand.';
+          zqSyncRoute();
         });
         actionCell.appendChild(use);
         row.appendChild(actionCell);
@@ -2587,7 +3215,7 @@ New/draft older than 3 days: <strong><?php echo (int)$report['aging']; ?></stron
 </div>
 <?php require DIR_WS_INCLUDES . 'footer.php'; ?>
 <script>
-/* zenX Quote v1.2.11/v1.2.12 — admin line-item autocomplete.
+/* zenX Quote v1.2.11/v1.2.12/v1.2.14 — admin line-item autocomplete + quantity totals.
    Every item row (existing, blank "add" rows, cloned rows, and the
    New quote rows): typing 2+ characters in Item OR Model searches
    the catalog after a short pause. Picking a result fills the whole
@@ -2666,9 +3294,106 @@ New/draft older than 3 days: <strong><?php echo (int)$report['aging']; ?></stron
       delete row.dataset.zqSnapModel;
       var resolve = row.querySelector('input[type="checkbox"][name^="line_resolve"]');
       if (resolve) resolve.checked = false;
+      row.dataset.zqCartonLb = '0';
+      row.dataset.zqPerSqftLb = '0';
+      row.dataset.zqEachLb = '0';
+      row.dataset.zqCoverageFallback = '0';
       setLinkLabel(row, 'Custom item (not linked to catalog)');
+      updateQtyTotals();
     }
   }
+
+  /* Quantity totals (v1.2.14): total boxes/cartons, sq ft and
+     weight from the rows as they are on the page, mirroring
+     ZenxQuoteManager::quantityTotals() on the server. Weight
+     parts ride on each row (data-zq-*-lb) from the catalog
+     product; free-text rows have none and mark weight partial. */
+  function fmtBoxes(v) {
+    return String(Math.round(v * 100) / 100)
+      .replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+  function fmtSqft(v) {
+    return v.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+  function updateQtyTotals() {
+    document.querySelectorAll('.zq-qty-totals').forEach(function (box) {
+      var card = box.closest('.card');
+      if (!card) return;
+      var boxes = 0, sqft = 0, weight = 0;
+      var boxesKnown = false, sqftKnown = false, weightKnown = false;
+      var boxesComplete = true, sqftComplete = true, weightComplete = true;
+      var anyLine = false;
+      card.querySelectorAll('tbody tr').forEach(function (row) {
+        var name = field(row, 'line_name[]');
+        if (!name || name.value.trim() === '') return;
+        var qty = parseFloat((field(row, 'line_qty[]') || {}).value) || 0;
+        if (qty <= 0) return;
+        anyLine = true;
+        var basis = (field(row, 'line_unit_basis[]') || {}).value || 'each';
+        var coverage = parseFloat((field(row, 'line_coverage[]') || {}).value) || 0;
+        var area = parseFloat((field(row, 'line_area[]') || {}).value) || 0;
+        var cartonLb = parseFloat(row.dataset.zqCartonLb) || 0;
+        var perSqftLb = parseFloat(row.dataset.zqPerSqftLb) || 0;
+        var eachLb = parseFloat(row.dataset.zqEachLb) || 0;
+        var covFallback = parseFloat(row.dataset.zqCoverageFallback) || 0;
+        var lineWeight = null;
+        if (basis === 'carton') {
+          if (coverage <= 0 && area > 0) {
+            boxesComplete = false;
+            sqft += area; sqftKnown = true;
+          } else {
+            boxes += qty; boxesKnown = true;
+            if (coverage > 0) { sqft += qty * coverage; sqftKnown = true; }
+            else if (area > 0) { sqft += area; sqftKnown = true; }
+            else sqftComplete = false;
+            if (cartonLb > 0) lineWeight = qty * cartonLb;
+            else if (perSqftLb > 0) {
+              var cov = coverage > 0 ? coverage : covFallback;
+              if (cov > 0) lineWeight = qty * cov * perSqftLb;
+            } else if (eachLb > 0) lineWeight = qty * eachLb;
+          }
+        } else if (basis === 'sqft') {
+          sqft += qty; sqftKnown = true;
+          if (coverage > 0) {
+            boxes += Math.ceil(qty / coverage - 1e-9); boxesKnown = true;
+          } else boxesComplete = false;
+          if (perSqftLb > 0) lineWeight = qty * perSqftLb;
+          else if (cartonLb > 0 && coverage > 0) {
+            lineWeight = qty / coverage * cartonLb;
+          }
+        } else if (eachLb > 0) {
+          lineWeight = qty * eachLb;
+        }
+        if (lineWeight !== null && lineWeight > 0) {
+          weight += lineWeight; weightKnown = true;
+        } else weightComplete = false;
+      });
+      var parts = [];
+      if (anyLine && boxesKnown) {
+        parts.push('Total boxes/cartons: ' + fmtBoxes(boxes)
+          + (boxesComplete ? '' : ' (partial — some lines to be confirmed)'));
+      }
+      if (anyLine && sqftKnown) {
+        parts.push('Total sq ft: ' + fmtSqft(sqft) + ' sq ft'
+          + (sqftComplete ? '' : ' (partial)'));
+      }
+      if (anyLine && weightKnown) {
+        parts.push('Total weight: '
+          + String(Math.round(weight)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+          + ' lb' + (weightComplete ? ''
+            : ' (partial — some lines have no catalog weight)'));
+      }
+      box.textContent = parts.join(' · ');
+      box.style.display = parts.length ? '' : 'none';
+    });
+  }
+  document.addEventListener('input', function (e) {
+    var el = e.target;
+    if (el && ['line_name[]', 'line_model[]', 'line_qty[]',
+        'line_coverage[]', 'line_area[]'].indexOf(el.name) !== -1) {
+      updateQtyTotals();
+    }
+  });
 
   function ensureDropdown() {
     if (dropdown) return dropdown;
@@ -2848,8 +3573,14 @@ New/draft older than 3 days: <strong><?php echo (int)$report['aging']; ?></stron
       + (product.coverage_sqft > 0
         ? ' · ' + product.coverage_sqft + ' sq ft/carton' : '')
       + ' · ' + (product.stock_label || ''));
+    var wp = product.weight_parts || {};
+    row.dataset.zqCartonLb = wp.carton_lb || 0;
+    row.dataset.zqPerSqftLb = wp.per_sqft_lb || 0;
+    row.dataset.zqEachLb = wp.each_lb || 0;
+    row.dataset.zqCoverageFallback = wp.coverage_fallback || 0;
     if (qty && !(parseFloat(qty.value) > 0)) qty.value = 1;
     updateAmount(row);
+    updateQtyTotals();
     applying = false;
     if (window.zqTaxAfterRowChange) window.zqTaxAfterRowChange(row);
     closeDropdown();
@@ -2942,10 +3673,15 @@ New/draft older than 3 days: <strong><?php echo (int)$report['aging']; ?></stron
         });
       delete clone.dataset.zqSnapName;
       delete clone.dataset.zqSnapModel;
+      clone.dataset.zqCartonLb = '0';
+      clone.dataset.zqPerSqftLb = '0';
+      clone.dataset.zqEachLb = '0';
+      clone.dataset.zqCoverageFallback = '0';
       var amount = clone.querySelector('.zq-line-amount');
       if (amount) amount.textContent = '';
       setLinkLabel(clone, '');
       tbody.appendChild(clone);
+      updateQtyTotals();
       if (window.zqTaxRecalcAll) window.zqTaxRecalcAll();
       var first = field(clone, 'line_name[]');
       if (first) first.focus();
@@ -2956,8 +3692,76 @@ New/draft older than 3 days: <strong><?php echo (int)$report['aging']; ?></stron
       closeDropdown();
     }
   });
+  updateQtyTotals();
   window.addEventListener('resize', positionDropdown);
   window.addEventListener('scroll', positionDropdown, true);
+})();
+</script>
+<script>
+(function () {
+  var zip = document.getElementById('zq-new-dest-zip');
+  if (!zip) return;
+  var state = document.getElementById('zq-new-dest-state');
+  var city = document.getElementById('zq-new-dest-city');
+  var hint = document.getElementById('zq-new-dest-hint');
+  var choice = document.getElementById('zq-new-tax-choice');
+  var note = document.getElementById('zq-new-tax-note');
+  var ranges = [[6,9,'PR'],[10,27,'MA'],[28,29,'RI'],[30,38,'NH'],[39,49,'ME'],
+    [50,59,'VT'],[60,69,'CT'],[70,89,'NJ'],[100,149,'NY'],[150,196,'PA'],
+    [197,199,'DE'],[200,205,'DC'],[206,219,'MD'],[220,246,'VA'],[247,268,'WV'],
+    [270,289,'NC'],[290,299,'SC'],[300,319,'GA'],[320,349,'FL'],[350,369,'AL'],
+    [370,385,'TN'],[386,397,'MS'],[398,399,'GA'],[400,427,'KY'],[430,458,'OH'],
+    [460,479,'IN'],[480,499,'MI'],[500,528,'IA'],[530,549,'WI'],[550,567,'MN'],
+    [570,577,'SD'],[580,588,'ND'],[590,599,'MT'],[600,629,'IL'],[630,658,'MO'],
+    [660,679,'KS'],[680,693,'NE'],[700,714,'LA'],[716,729,'AR'],[730,749,'OK'],
+    [750,799,'TX'],[800,816,'CO'],[820,831,'WY'],[832,838,'ID'],[840,847,'UT'],
+    [850,865,'AZ'],[870,884,'NM'],[885,885,'TX'],[889,898,'NV'],[900,961,'CA'],
+    [967,968,'HI'],[970,979,'OR'],[980,994,'WA'],[995,999,'AK']];
+  function stateForZip(z) {
+    var m = /^(\d{3})\d{2}(-\d{4})?$/.exec(String(z || '').trim());
+    if (!m) return '';
+    var p = parseInt(m[1], 10);
+    for (var i = 0; i < ranges.length; i++) {
+      if (p >= ranges[i][0] && p <= ranges[i][1]) return ranges[i][2];
+    }
+    return '';
+  }
+  function sync(fromZip) {
+    if (fromZip) { var zs = stateForZip(zip.value); if (zs) state.value = zs; }
+    var zs2 = stateForZip(zip.value);
+    hint.textContent = (zs2 && state.value && zs2 !== state.value)
+      ? 'ZIP ' + zip.value.trim() + ' is in ' + zs2 + ', not ' + state.value + '.'
+      : '';
+    var home = choice.getAttribute('data-home-state') || '';
+    var exempt = null;
+    if (choice.value === 'exempt') exempt = true;
+    else if (choice.value === 'charge') exempt = false;
+    else if (home && state.value) exempt = state.value !== home;
+    note.textContent = exempt === null
+      ? 'Auto: enter destination ZIP/state to decide tax.'
+      : (exempt ? 'Tax exempt.' : 'Charge tax.');
+    if (exempt !== null) {
+      var field = document.querySelector('[data-zq-tax] [name="tax_exempt"]');
+      if (field) field.value = exempt ? '1' : '0';
+      if (window.zqTaxRecalcAll) window.zqTaxRecalcAll();
+    }
+  }
+  zip.addEventListener('input', function () { sync(true); });
+  state.addEventListener('change', function () { sync(false); });
+  choice.addEventListener('change', function () { sync(false); });
+  zip.closest('form').addEventListener('submit', function (e) {
+    var zs = stateForZip(zip.value);
+    if ((zip.value.trim() || city.value.trim())
+        && (!city.value.trim() || !state.value
+            || !/^\d{5}(-\d{4})?$/.test(zip.value.trim())
+            || (zs && zs !== state.value))) {
+      e.preventDefault();
+      alert('Fix destination town/state/ZIP first — ZIP and state must match.');
+      zip.focus();
+    }
+  });
+  sync(false);
+  setTimeout(function () { sync(false); }, 0);
 })();
 </script>
 <script>
@@ -3135,12 +3939,42 @@ New/draft older than 3 days: <strong><?php echo (int)$report['aging']; ?></stron
     syncLabor(row);
     renderAll(false);
   };
+  /* Discount % -> Discount $ live (2026-12-28): % of the lines
+     subtotal, matching the server conversion on save. Typing
+     the $ amount directly clears the % so the two never fight. */
+  function syncDiscountPercent(form) {
+    var pctEl = form.querySelector('[name="discount_percent"]');
+    var amtEl = form.querySelector('[name="discount_amount"]');
+    if (!pctEl || !amtEl) return;
+    var pct = Math.max(0, Math.min(100, num(pctEl)));
+    if (!(pct > 0)) return;
+    var subtotal = 0;
+    form.querySelectorAll('[name="line_name[]"]').forEach(function (nameEl) {
+      var row = nameEl.closest('tr');
+      if (!row || nameEl.value.trim() === '') return;
+      var qty = num(row.querySelector('[name="line_qty[]"]'));
+      var price = num(row.querySelector('[name="line_price[]"]'));
+      if (qty > 0) subtotal += qty * price;
+    });
+    amtEl.value = (Math.round(subtotal * pct) / 100).toFixed(2);
+  }
   document.addEventListener('input', function (e) {
     var el = e.target;
     if (!el || !el.name) return;
     if (el.name === 'line_name[]') syncLabor(el.closest('tr'));
+    var form = el.closest ? el.closest('form') : null;
+    if (form && (el.name === 'discount_percent'
+        || el.name === 'line_qty[]' || el.name === 'line_price[]'
+        || el.name === 'line_name[]')) {
+      syncDiscountPercent(form);
+    }
+    if (form && el.name === 'discount_amount') {
+      var pctEl = form.querySelector('[name="discount_percent"]');
+      if (pctEl) pctEl.value = '';
+    }
     if (['line_name[]', 'line_qty[]', 'line_price[]',
-        'discount_amount', 'shipping_amount'].indexOf(el.name) >= 0) {
+        'discount_amount', 'discount_percent',
+        'shipping_amount'].indexOf(el.name) >= 0) {
       renderAll(false);
     }
   });

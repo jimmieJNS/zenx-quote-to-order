@@ -5,6 +5,9 @@
  * My Account, and linking a checkout order back to its quote.
  * No core edits.
  */
+if (!defined('IS_ADMIN_FLAG')) {
+    die('Illegal Access');
+}
 class zcObserverZenxQuote extends base
 {
     public function __construct()
@@ -58,7 +61,8 @@ class zcObserverZenxQuote extends base
                 $coverage = (float)$info['coverage'];
                 if ($coverage <= 0) $coverage = ZenxQuoteManager::coverageForProduct($product);
                 $customerId = isset($_SESSION['customer_id']) ? (int)$_SESSION['customer_id'] : 0;
-                $contact = ['name' => '', 'email' => '', 'phone' => ''];
+                $contact = ['name' => '', 'email' => '', 'phone' => '',
+                    'street' => '', 'city' => '', 'state' => '', 'zip' => ''];
                 if ($customerId > 0) {
                     $prefill = ZenxQuoteManager::customerPrefill($customerId);
                     foreach ($contact as $key => $value) {
@@ -93,9 +97,17 @@ class zcObserverZenxQuote extends base
                     'roomRequired' => $roomQuestion !== null && !empty($roomQuestion['required']),
                     'askFulfillment' => ZenxQuoteManager::formQuestionOfType($formDefinition, 'fulfillment') !== null,
                     'askLocation' => ZenxQuoteManager::formQuestionOfType($formDefinition, 'location') !== null,
+                    'requireFullName' => ZenxQuoteManager::requireFullName(),
+                    'requireDeliveryAddress' => ZenxQuoteManager::requireDeliveryAddress(),
+                    'allowGuest' => ZenxQuoteManager::cfg('ALLOW_GUEST', 'true') === 'true',
                     'askStairs' => ZenxQuoteManager::formQuestionOfType($formDefinition, 'stairs') !== null,
                     'askTransitions' => ZenxQuoteManager::formQuestionOfType($formDefinition, 'transitions') !== null,
+                    'addonQuestions' => ZenxQuoteManager::addonQuestionsForProduct($product),
+                    'askAddons' => ZenxQuoteManager::formQuestionOfType($formDefinition, 'product_addons') !== null,
+                    'addonsRequired' => ($addonQuestion = ZenxQuoteManager::formQuestionOfType($formDefinition, 'product_addons')) !== null && !empty($addonQuestion['required']),
                     'hasPhoto' => ZenxQuoteManager::formQuestionOfType($formDefinition, 'photo') !== null,
+                    'installServiceArea' => ZenxQuoteManager::installServiceArea(),
+                    'installOutsideNote' => ZenxQuoteManager::installOutsideNote(),
                 ];
             }
             $e = static fn($v) => ZenxQuoteManager::e($v);
@@ -146,7 +158,7 @@ fieldset.zqq-field{border:0;padding:0}
 .zqq-transition-qty{display:inline-flex;align-items:center;gap:7px;font-weight:700}
 .zqq-transition-qty[hidden]{display:none}
 .zqq-transition-qty input{width:96px;min-height:52px;padding:12px;border:2px solid #94a3b8;border-radius:8px;font-size:16px;background:#fff;color:#0f172a}
-.zqq-transition-total{background:#f0f9ff;border:2px solid #7dd3fc;border-radius:10px;padding:11px 14px;margin:0 0 12px;font-weight:700;color:#0c4a6e}
+.zqq-addon{border:2px solid #cbd5e1;border-radius:10px;padding:12px 14px;margin:0 0 10px}.zqq-addon legend{font-weight:700;padding:0 4px}.zqq-transition-total{background:#f0f9ff;border:2px solid #7dd3fc;border-radius:10px;padding:11px 14px;margin:0 0 12px;font-weight:700;color:#0c4a6e}
 .zqq-photo-choices{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 8px}
 .zqq-photo-option{position:relative;flex:1 1 200px}
 .zqq-photo-option input[type=file]{position:absolute!important;width:1px!important;height:1px!important;min-height:0!important;padding:0!important;border:0!important;opacity:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -171,7 +183,7 @@ fieldset.zqq-field{border:0;padding:0}
 <?php } ?>
 </style>
 <?php if ($questionnaire) { ?>
-<div class="zqq-overlay" id="zqqOverlay" data-zenx-quote-version="1.2.2" hidden>
+<div class="zqq-overlay" id="zqqOverlay" data-zenx-quote-version="1.2.28" hidden>
   <div class="zqq-modal" role="dialog" aria-modal="true" aria-labelledby="zqqTitle" aria-describedby="zqqIntro">
     <div class="zqq-head">
       <h2 id="zqqTitle"><?php echo $e(ZenxQuoteManager::questionnaireTitle()); ?></h2>
@@ -179,6 +191,9 @@ fieldset.zqq-field{border:0;padding:0}
     </div>
     <p class="zqq-product"><?php echo $e($product['products_name']); ?><?php if (trim((string)$product['products_model']) !== '') { ?> (<?php echo $e($product['products_model']); ?>)<?php } ?></p>
     <p class="zqq-intro" id="zqqIntro"><?php echo $e(ZenxQuoteManager::questionnaireIntro()); ?></p>
+<?php if (!empty($popup['allowGuest'])) { ?>
+    <p class="zqq-small">No account needed — logging in is optional and just pre-fills your details.</p>
+<?php } ?>
     <form id="zqqForm" method="post" enctype="multipart/form-data" action="<?php echo $e($popup['submitUrl']); ?>">
       <input type="hidden" name="zenx_action" value="questionnaire_submit">
       <input type="hidden" name="products_id" value="<?php echo (int)$product['products_id']; ?>">
@@ -216,7 +231,7 @@ fieldset.zqq-field{border:0;padding:0}
         <div class="zqq-field"><label for="zqqArea">Or total sq ft to cover</label>
           <input type="number" id="zqqArea" name="area_sqft" step="any" min="0" inputmode="decimal" placeholder="e.g. 120"></div>
         <div class="zqq-field"><label for="zqqWaste">Waste / overage %</label>
-          <input type="number" id="zqqWaste" name="waste_percent" step="any" min="0" max="50" inputmode="decimal" value="<?php echo $e(ZenxQuoteManager::qty($popup['waste'])); ?>"></div>
+          <input type="number" id="zqqWaste" name="waste_percent" step="any" min="0" max="50" inputmode="decimal" value="<?php echo $e(ZenxQuoteManager::qtyInput($popup['waste'])); ?>"></div>
       </div>
       <div class="zqq-summary" id="zqqSummary" aria-live="polite">Enter your room size and we will estimate the square feet and boxes needed. <strong>Estimate only — we will confirm pricing and quantities.</strong></div>
       </div>
@@ -256,7 +271,25 @@ fieldset.zqq-field{border:0;padding:0}
           <input type="text" id="zqqTransitionNotes" name="transition_notes" maxlength="500" placeholder="e.g. two doorways about 3 ft each"></div>
       </div>
       </div>
-<?php   } elseif ($zqType === 'fulfillment') { ?>
+<?php   } elseif ($zqType === 'product_addons') {
+          if (($popup['addonQuestions'] ?? []) !== []) { ?>
+      <div<?php echo $zqWrapAttrs; ?>>
+      <fieldset class="zqq-field"><legend><?php echo $e($zqLabel); ?><?php echo $zqStar; ?></legend>
+<?php     if ($zqHelp !== '') { ?><p class="zqq-small"><?php echo $e($zqHelp); ?></p><?php } ?>
+<?php     foreach ($popup['addonQuestions'] as $zqAddon) { ?>
+        <fieldset class="zqq-addon"><legend><?php echo $e($zqAddon['label']); ?></legend>
+          <div class="zqq-radios">
+            <label><input type="radio" name="product_addons[<?php echo $e($zqAddon['key']); ?>]" value="yes"<?php echo $zqRequired ? ' required data-zqq-required="1"' : ''; ?>> Yes, quote it</label>
+            <label><input type="radio" name="product_addons[<?php echo $e($zqAddon['key']); ?>]" value="no"> No</label>
+            <label><input type="radio" name="product_addons[<?php echo $e($zqAddon['key']); ?>]" value="not_sure"> Not sure</label>
+          </div></fieldset>
+<?php     } ?>
+        <div class="zqq-field"><label for="zqqAddonDetails">Add-on details (optional)</label>
+          <input type="text" id="zqqAddonDetails" name="product_addons_details" maxlength="500" placeholder="e.g. grout color, pad thickness, glue type"></div>
+      </fieldset>
+      </div>
+<?php     }
+        } elseif ($zqType === 'fulfillment') { ?>
       <div<?php echo $zqWrapAttrs; ?>>
       <fieldset class="zqq-field"><legend><?php echo $e($zqLabel); ?></legend>
         <div class="zqq-radios">
@@ -268,23 +301,28 @@ fieldset.zqq-field{border:0;padding:0}
       </div>
 <?php   } elseif ($zqType === 'location') {
           $zqAskFulfillment = $popup['askFulfillment'];
+          $zqRequireAddress = !empty($popup['requireDeliveryAddress']);
 ?>
       <div<?php echo $zqWrapAttrs; ?>>
-      <div id="zqqLocationWrap"<?php echo $zqAskFulfillment ? ' hidden' : ''; ?>>
-        <p class="zqq-small" id="zqqLocationHelp"<?php echo $zqAskFulfillment ? '' : ' hidden'; ?>></p>
+      <div id="zqqLocationWrap"<?php echo $zqAskFulfillment && !$zqRequireAddress ? ' hidden' : ''; ?>>
+        <p class="zqq-small" id="zqqLocationHelp"<?php echo $zqAskFulfillment && !$zqRequireAddress ? '' : ' hidden'; ?>></p>
+        <div class="zqq-field" id="zqqStreetWrap"><label for="zqqStreet" id="zqqStreetLabel">Delivery street address<?php echo $zqRequireAddress ? ' *' : ''; ?></label>
+          <input type="text" id="zqqStreet" name="delivery_street" autocomplete="street-address" maxlength="128" aria-describedby="zqqLocationHelp"<?php echo $zqRequireAddress ? ' required' : ''; ?> value="<?php echo $e($contact['street'] ?? ''); ?>"></div>
         <div class="zqq-grid">
-          <div class="zqq-field" id="zqqTownWrap"><label for="zqqTown" id="zqqTownLabel"><?php echo $e($zqLabel); ?></label>
-            <input type="text" id="zqqTown" name="town" autocomplete="address-level2" maxlength="80" aria-describedby="zqqLocationHelp"></div>
-          <div class="zqq-field" id="zqqZipWrap"><label for="zqqZip" id="zqqZipLabel">ZIP code</label>
-            <input type="text" id="zqqZip" name="zip" autocomplete="postal-code" maxlength="12" inputmode="numeric" aria-describedby="zqqLocationHelp"></div>
+          <div class="zqq-field" id="zqqTownWrap"><label for="zqqTown" id="zqqTownLabel"><?php echo $zqRequireAddress ? 'Delivery town / city *' : $e($zqLabel); ?></label>
+            <input type="text" id="zqqTown" name="town" autocomplete="address-level2" maxlength="80" aria-describedby="zqqLocationHelp"<?php echo $zqRequireAddress ? ' required' : ''; ?> value="<?php echo $e($contact['city'] ?? ''); ?>"></div>
+          <div class="zqq-field" id="zqqStateWrap"><label for="zqqState" id="zqqStateLabel">State<?php echo $zqRequireAddress ? ' *' : ''; ?></label>
+            <input type="text" id="zqqState" name="state" autocomplete="address-level1" maxlength="32" placeholder="e.g. FL" aria-describedby="zqqLocationHelp"<?php echo $zqRequireAddress ? ' required' : ''; ?> value="<?php echo $e($contact['state'] ?? ''); ?>"></div>
+          <div class="zqq-field" id="zqqZipWrap"><label for="zqqZip" id="zqqZipLabel">ZIP code<?php echo $zqRequireAddress ? ' *' : ''; ?></label>
+            <input type="text" id="zqqZip" name="zip" autocomplete="postal-code" maxlength="12" inputmode="numeric" aria-describedby="zqqLocationHelp"<?php echo $zqRequireAddress ? ' required' : ''; ?> value="<?php echo $e($contact['zip'] ?? ''); ?>"></div>
         </div>
       </div>
       </div>
 <?php   } elseif ($zqType === 'contact') { ?>
       <div<?php echo $zqWrapAttrs; ?>>
       <div class="zqq-grid">
-        <div class="zqq-field"><label for="zqqName">Your name *</label>
-          <input type="text" id="zqqName" name="customer_name" autocomplete="name" maxlength="128" required value="<?php echo $e($contact['name']); ?>"></div>
+        <div class="zqq-field"><label for="zqqName"><?php echo !empty($popup['requireFullName']) ? 'Your full name *' : 'Your name *'; ?></label>
+          <input type="text" id="zqqName" name="customer_name" autocomplete="name" maxlength="128" required<?php echo !empty($popup['requireFullName']) ? ' placeholder="First and last name" pattern=".*\\S+\\s+\\S+.*" title="Please enter your first and last name"' : ''; ?> value="<?php echo $e($contact['name']); ?>"></div>
         <div class="zqq-field"><label for="zqqPhone">Phone<?php echo ZenxQuoteManager::cfg('REQUIRE_PHONE', 'false') === 'true' ? ' *' : ''; ?></label>
           <input type="tel" id="zqqPhone" name="customer_phone" autocomplete="tel" maxlength="64"<?php echo ZenxQuoteManager::cfg('REQUIRE_PHONE', 'false') === 'true' ? ' required' : ''; ?> value="<?php echo $e($contact['phone']); ?>"></div>
       </div>
@@ -468,6 +506,26 @@ fieldset.zqq-field{border:0;padding:0}
       var value = chosen ? chosen.value : '';
       var wrap = el('zqqLocationWrap');
       if (!wrap) return;
+      if (popup.requireDeliveryAddress) {
+        // Full delivery/job address on every request, pickup
+        // included — always shown, always required.
+        wrap.hidden = false;
+        ['zqqStreet', 'zqqTown', 'zqqState', 'zqqZip'].forEach(function(id){
+          var input = el(id);
+          if (input) { input.required = true; input.disabled = false; }
+        });
+        ['zqqStreetWrap', 'zqqTownWrap', 'zqqStateWrap', 'zqqZipWrap'].forEach(function(id){
+          if (el(id)) el(id).hidden = false;
+        });
+        el('zqqStreetLabel').textContent = 'Delivery street address *';
+        el('zqqTownLabel').textContent = 'Delivery town / city *';
+        el('zqqStateLabel').textContent = 'State *';
+        el('zqqZipLabel').textContent = 'ZIP code *';
+        var addressHelp = el('zqqLocationHelp');
+        addressHelp.textContent = 'We need the full delivery / job address so we can quote delivery or freight accurately.';
+        addressHelp.hidden = false;
+        return;
+      }
       var town = el('zqqTown'), zip = el('zqqZip');
       var townWrap = el('zqqTownWrap'), zipWrap = el('zqqZipWrap');
       var help = el('zqqLocationHelp');
@@ -577,6 +635,77 @@ fieldset.zqq-field{border:0;padding:0}
   form.addEventListener('change', syncConditionals);
   form.addEventListener('input', syncConditionals);
   syncConditionals();
+  // Installation service area: once the town/ZIP shows the job is
+  // outside it, the installation choice is taken away (materials
+  // only is selected) and a note explains why, right by the
+  // town/ZIP fields. The server enforces the same rule, so this
+  // is presentation, not the only guard. No area configured (the
+  // default) = nothing changes.
+  function installAreaStatus(){
+    var entries = popup.installServiceArea || [];
+    if (!entries.length) return 'unrestricted';
+    var zipNode = el('zqqZip'), townNode = el('zqqTown');
+    var zip = zipNode && !zipNode.disabled ? zipNode.value.trim() : '';
+    var zip5 = /^\d{5}/.test(zip) ? zip.slice(0, 5) : '';
+    if (zip5) {
+      for (var i = 0; i < entries.length; i++) {
+        var m = /^(\d{3,5})(\*?)$/.exec(entries[i].trim());
+        if (m && (m[2] === '*' ? zip5.indexOf(m[1]) === 0 : zip5 === m[1])) return 'inside';
+      }
+      return 'outside';
+    }
+    var town = townNode ? townNode.value.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim() : '';
+    if (!town) return 'unknown';
+    var hasTowns = false;
+    for (var j = 0; j < entries.length; j++) {
+      if (/^\d{3,5}\*?$/.test(entries[j].trim())) continue;
+      hasTowns = true;
+      var entry = entries[j].toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (entry && entry === town) return 'inside';
+    }
+    return hasTowns ? 'outside' : 'unknown';
+  }
+  function syncInstallArea(){
+    if (!(popup.installServiceArea || []).length) return;
+    var radios = form.querySelectorAll('input[name="install_choice"]');
+    if (!radios.length) return;
+    var wrap = radios[0].closest('[data-zqq-question]');
+    var note = el('zqqInstallAreaNote');
+    if (!note) {
+      note = document.createElement('div');
+      note.id = 'zqqInstallAreaNote';
+      note.className = 'zqq-summary';
+      note.setAttribute('role', 'status');
+      note.textContent = popup.installOutsideNote || '';
+      var locationWrap = el('zqqLocationWrap');
+      var anchor = locationWrap ? locationWrap.closest('[data-zqq-question]') : wrap;
+      if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(note, anchor.nextSibling);
+    }
+    var outside = installAreaStatus() === 'outside';
+    note.hidden = !outside;
+    radios.forEach(function(radio){
+      if (radio.value === 'materials_only') {
+        if (outside) radio.checked = true;
+      } else {
+        radio.disabled = outside;
+        if (outside) radio.checked = false;
+      }
+    });
+    if (wrap) {
+      if (outside) wrap.hidden = true;
+      else if (!wrap.hasAttribute('data-show-when-question')) wrap.hidden = false;
+    }
+  }
+  ['zqqTown', 'zqqZip'].forEach(function(id){
+    if (el(id)) {
+      el(id).addEventListener('input', syncInstallArea);
+      el(id).addEventListener('change', syncInstallArea);
+    }
+  });
+  form.querySelectorAll('input[name="fulfillment"]').forEach(function(radio){
+    radio.addEventListener('change', syncInstallArea);
+  });
+  syncInstallArea();
   // Quantity-per-option checkboxes: checking a choice reveals its
   // How many? box (same pattern as transition types).
   form.querySelectorAll('input[data-zqq-qty-for]').forEach(function(qty){
@@ -610,6 +739,7 @@ fieldset.zqq-field{border:0;padding:0}
     }
     updateSummary();
     syncConditionals();
+    syncInstallArea();
     overlay.hidden = false;
     overlay.classList.add('zqq-open');
     document.body.style.overflow = 'hidden';
@@ -745,6 +875,38 @@ fieldset.zqq-field{border:0;padding:0}
         }
       }
     }
+    if (popup.requireFullName && el('zqqName')) {
+      var nameParts = el('zqqName').value.trim().split(/\s+/).filter(Boolean);
+      var firstLetters = (nameParts[0] || '').replace(/[^A-Za-zÀ-ÖØ-öø-ÿ]/g, '');
+      var lastLetters = (nameParts[nameParts.length - 1] || '').replace(/[^A-Za-zÀ-ÖØ-öø-ÿ]/g, '');
+      if (nameParts.length < 2 || firstLetters.length < 2 || lastLetters.length < 2) {
+        showError('Please enter your full name (first and last name).');
+        el('zqqName').focus();
+        return;
+      }
+    }
+    if (popup.requireDeliveryAddress) {
+      var addressChecks = [
+        ['zqqStreet', 'Please enter the full delivery street address.'],
+        ['zqqTown', 'Please enter the delivery town / city.'],
+        ['zqqState', 'Please enter the delivery state.'],
+        ['zqqZip', 'Please enter the delivery ZIP code so we can quote the delivery or freight.']
+      ];
+      for (var aci = 0; aci < addressChecks.length; aci++) {
+        var addressInput = el(addressChecks[aci][0]);
+        if (!addressInput || !addressInput.value.trim()
+            || (addressChecks[aci][0] === 'zqqStreet' && addressInput.value.trim().length < 5)) {
+          showError(addressChecks[aci][1]);
+          if (addressInput) addressInput.focus();
+          return;
+        }
+      }
+      if (!/^[0-9A-Za-z][0-9A-Za-z \-]{2,11}$/.test(el('zqqZip').value.trim())) {
+        showError('Please check the delivery ZIP / postal code.');
+        el('zqqZip').focus();
+        return;
+      }
+    }
     if (popup.askFulfillment) {
       var fChosen = form.querySelector('input[name="fulfillment"]:checked');
       if (!fChosen) {
@@ -769,6 +931,18 @@ fieldset.zqq-field{border:0;padding:0}
         if (!/^[0-9A-Za-z][0-9A-Za-z \-]{2,11}$/.test(zipValue)) {
           showError('Please check the delivery ZIP / postal code.');
           el('zqqZip').focus();
+          return;
+        }
+      }
+    }
+    if (popup.askAddons && popup.addonsRequired && popup.addonQuestions) {
+      for (var ai = 0; ai < popup.addonQuestions.length; ai++) {
+        var addon = popup.addonQuestions[ai];
+        var addonChosen = form.querySelector('input[name="product_addons[' + addon.key + ']"]:checked');
+        if (!addonChosen) {
+          showError('Please tell us whether you need ' + addon.summary_label + ' quoted (or choose Not sure).');
+          var addonFirst = form.querySelector('input[name="product_addons[' + addon.key + ']"]');
+          if (addonFirst) addonFirst.focus();
           return;
         }
       }

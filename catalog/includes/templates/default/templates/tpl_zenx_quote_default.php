@@ -1,5 +1,8 @@
 <?php
 /** zenX Quote-to-Order storefront template. */
+if (!defined('IS_ADMIN_FLAG')) {
+    die('Illegal Access');
+}
 $e = static fn($v) => ZenxQuoteManager::e($v);
 $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
 ?>
@@ -64,6 +67,7 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
 <?php if (!empty($zenxQuoteNotice)) { ?><div class="alert alert-success" role="alert"><?php echo $e($zenxQuoteNotice); ?></div><?php } ?>
 
 <?php if ($zenxQuoteView === 'view' && $zenxQuote) { $q = $zenxQuote; $t = ZenxQuoteManager::totals($q, $zenxQuoteItems);
+  $zqQtyTotals = ZenxQuoteManager::quantityTotals($zenxQuoteItems);
   $zqUnpriced = in_array($q['status'], ['new', 'draft'], true);
   $zqPairs = ZenxQuoteManager::questionnairePairs($q);
   $zqPhoto = ZenxQuoteManager::photoUrl($q);
@@ -124,20 +128,29 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
       <td class="zenx-quote-cell-amount" data-label="Amount"><?php echo $e(ZenxQuoteManager::money((float)$it['qty'] * (float)$it['unit_price'])); ?></td><?php } ?></tr>
     <?php } ?>
     </tbody></table></div>
+  <?php if ($zqUnpriced && ($zqQtyTotals['boxes_complete'] || $zqQtyTotals['sqft_complete'] || $zqQtyTotals['weight_complete'])) { ?>
+  <div class="zenx-quote-totals" aria-label="Quantity totals">
+    <?php if ($zqQtyTotals['boxes_complete']) { ?><div><span>Total boxes/cartons</span><strong><?php echo $e(rtrim(rtrim(number_format($zqQtyTotals['boxes'], 2), '0'), '.')); ?></strong></div><?php } ?>
+    <?php if ($zqQtyTotals['sqft_complete']) { ?><div><span>Total sq ft</span><strong><?php echo $e(number_format($zqQtyTotals['sqft'], 2)); ?> sq ft</strong></div><?php } ?>
+    <?php if ($zqQtyTotals['weight_complete']) { ?><div><span>Total weight</span><strong><?php echo $e(number_format(round($zqQtyTotals['weight_lb']))); ?> lb</strong></div><?php } ?>
+  </div>
+  <?php } ?>
   <?php if (!$zqUnpriced) { ?>
   <div class="zenx-quote-totals">
+    <?php if ($zqQtyTotals['boxes_complete']) { ?><div><span>Total boxes/cartons</span><strong><?php echo $e(rtrim(rtrim(number_format($zqQtyTotals['boxes'], 2), '0'), '.')); ?></strong></div><?php } ?>
+    <?php if ($zqQtyTotals['sqft_complete']) { ?><div><span>Total sq ft</span><strong><?php echo $e(number_format($zqQtyTotals['sqft'], 2)); ?> sq ft</strong></div><?php } ?>
+    <?php if ($zqQtyTotals['weight_complete']) { ?><div><span>Total weight</span><strong><?php echo $e(number_format(round($zqQtyTotals['weight_lb']))); ?> lb</strong></div><?php } ?>
     <div><span>Subtotal</span><strong><?php echo $e(ZenxQuoteManager::money($t['subtotal'])); ?></strong></div>
     <?php if ($t['discount'] > 0) { ?><div><span>Discount</span><strong>&minus;<?php echo $e(ZenxQuoteManager::money($t['discount'])); ?></strong></div><?php } ?>
     <div><span><?php echo $e(ZenxQuoteManager::shippingLabel($q)); ?><?php if (in_array($zqFulfillmentType, ['ship_parcel', 'ship_freight'], true) && trim((string)($q['shipping_carrier'] ?? '')) !== '') { ?> (<?php echo $e($q['shipping_carrier']); ?>)<?php } ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['shipping'])); ?></strong></div>
     <div><span><?php echo $e(ZenxQuoteManager::taxLabel($t)); ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['tax'])); ?><?php echo !empty($t['tax_exempt']) ? ' (exempt)' : ''; ?></strong></div>
-    <div class="zenx-quote-total-row"><span>Total</span><strong><?php echo $e(ZenxQuoteManager::money($t['total'])); ?></strong></div>
     <?php if ($t['fee_percent'] > 0) { [$zqFeeLabels, $zqFreeLabels] = ZenxQuoteManager::paymentFeeMethodLabels(); ?>
-    <div><span>Total paying by <?php echo $e(implode(', ', $zqFreeLabels)); ?> (no service fee)</span><strong><?php echo $e(ZenxQuoteManager::money($t['total'])); ?></strong></div>
-    <div><span>Total paying by <?php echo $e(implode(' or ', $zqFeeLabels)); ?> (includes <?php echo $e(ZenxQuoteManager::qty($t['fee_percent'])); ?>% service fee <?php echo $e(ZenxQuoteManager::money($t['fee_full'])); ?>)</span><strong><?php echo $e(ZenxQuoteManager::money($t['total_with_fee'])); ?></strong></div>
-    <?php } ?>
+    <div class="zenx-quote-total-row"><span>Total before payment-method service fee</span><strong><?php echo $e(ZenxQuoteManager::money($t['total'])); ?></strong></div>
+    <div><span><?php echo $e($t['terms_label']); ?> by <?php echo $e(implode(', ', $zqFreeLabels)); ?> (no service fee)</span><strong><?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></strong></div>
+    <div><span><?php echo $e($t['terms_label']); ?> by <?php echo $e(implode(' or ', $zqFeeLabels)); ?> (includes <?php echo $e(ZenxQuoteManager::qty($t['fee_percent'])); ?>% service fee of <?php echo $e(ZenxQuoteManager::money($t['fee_due'])); ?>)</span><strong><?php echo $e(ZenxQuoteManager::money($t['due_now_with_fee'])); ?></strong></div>
+    <?php } else { ?>
+    <div class="zenx-quote-total-row"><span>Total</span><strong><?php echo $e(ZenxQuoteManager::money($t['total'])); ?></strong></div>
     <div><span><?php echo $e($t['terms_label']); ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></strong></div>
-    <?php if ($t['fee_percent'] > 0) { ?>
-    <div><span><?php echo $e($t['terms_label']); ?> paying by <?php echo $e(implode(' or ', $zqFeeLabels)); ?> (includes <?php echo $e(ZenxQuoteManager::qty($t['fee_percent'])); ?>% service fee <?php echo $e(ZenxQuoteManager::money($t['fee_due'])); ?>)</span><strong><?php echo $e(ZenxQuoteManager::money($t['due_now_with_fee'])); ?></strong></div>
     <?php } ?>
     <?php if ($t['balance'] > 0) { ?>
     <div><span><?php echo $e($t['balance_label']); ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['balance'])); ?></strong></div>
@@ -157,25 +170,127 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
     <a class="zenx-quote-btn zenx-quote-btn-secondary" href="<?php echo $e(ZenxQuoteManager::viewUrl($q, '&pdf=1')); ?>">Download PDF</a>
   </div>
 
+  <?php $zqBarrier = ZenxQuoteManager::barrierInfo($q, $zenxQuoteItems);
+  if ($zqBarrier['applicable'] && in_array($q['status'], ['sent', 'viewed', 'accepted'], true)
+      && !ZenxQuoteManager::isExpired($q)) { ?>
+    <div class="zenx-quote-box" id="zenx-quote-barrier" style="border-left:6px solid #b45309">
+      <h2><?php echo $e($zqBarrier['label']); ?> — please choose</h2>
+      <p>Your quote has <strong><?php echo $e(ZenxQuoteManager::qty($zqBarrier['flooring_sqft'])); ?> sq ft</strong>
+      of click-lock flooring. Over a <strong>concrete slab</strong>, the flooring manufacturer generally
+      requires or recommends a <strong>6-mil vapor barrier</strong> sheet over the slab, under the flooring —
+      moisture damage without one may not be covered by the manufacturer warranty.
+      This is a manufacturer/warranty instruction for flooring over concrete, not a building-code
+      requirement for a sheet over an existing slab.
+      <?php if ($zqBarrier['high_moisture']) { ?><strong>Slab moisture is a bigger risk in
+      <?php echo $e($zqBarrier['install_state']); ?>, so we strongly recommend adding it over concrete.</strong>
+      <?php } elseif ($zqBarrier['install_state'] !== '') { ?>That applies over concrete in
+      <?php echo $e($zqBarrier['install_state']); ?> too — the subfloor is what matters, not the state.
+      <?php } ?>
+      Over a wood or other non-concrete subfloor, no barrier is needed.</p>
+      <?php if ($zqBarrier['has_barrier_line']) { ?>
+      <p><strong>Already on this quote:</strong> <?php echo $e($zqBarrier['barrier_lines'][0]['products_name']); ?>
+      x <?php echo $e(ZenxQuoteManager::qty($zqBarrier['barrier_qty'])); ?> =
+      <?php echo $e(ZenxQuoteManager::money($zqBarrier['barrier_amount'])); ?>.
+      <?php if ($zqBarrier['freight_review']) { ?>Shipping/freight was priced without it, so we will
+      confirm/re-rate freight before shipping and contact you if it changes.<?php } ?></p>
+      <?php } elseif ($zqBarrier['choice'] === 'already_have') { ?>
+      <p><strong>Recorded:</strong> you already have a vapor barrier — none was added.</p>
+      <?php } elseif ($zqBarrier['choice'] === 'opt_out') { ?>
+      <p><strong>Recorded:</strong> you opted out of the <?php echo $e($zqBarrier['label']); ?>
+      with the acknowledgment below.</p>
+      <?php } elseif ($zqBarrier['choice'] === 'not_needed' && $zqBarrier['satisfied']) { ?>
+      <p><strong>Recorded:</strong> subfloor is not concrete, so no vapor barrier is needed.</p>
+      <?php } elseif ($zqBarrier['can_add']) { ?>
+      <p><strong>Add it here:</strong> <?php echo (int)$zqBarrier['needed_qty']; ?> roll<?php echo $zqBarrier['needed_qty'] === 1 ? '' : 's'; ?>
+      (<?php echo $e(ZenxQuoteManager::qty($zqBarrier['coverage'])); ?> sq ft/roll) x
+      <?php echo $e(ZenxQuoteManager::money($zqBarrier['unit_price'])); ?> =
+      <strong><?php echo $e(ZenxQuoteManager::money($zqBarrier['add_amount'])); ?></strong><?php
+      if ($zqBarrier['add_tax'] > 0) { ?> plus <?php echo $e(ZenxQuoteManager::money($zqBarrier['add_tax'])); ?> tax<?php }
+      elseif (!empty($q['tax_exempt'])) { ?>, no tax (this quote is tax exempt)<?php } ?>.
+      Totals and the amount due update as soon as you add it.
+      <?php if (in_array($zqFulfillmentType, ['ship_parcel', 'ship_freight', 'local_delivery', 'job_site'], true)) { ?>
+      It adds about <?php echo $e(ZenxQuoteManager::qty($zqBarrier['weight_lb'])); ?> lb, and
+      shipping/freight on this quote was priced without it — we will confirm/re-rate freight
+      before shipping and contact you if it changes.<?php } ?></p>
+      <?php } ?>
+      <?php if ($zqBarrier['required']) { ?>
+      <p><strong>Please make this choice before accepting</strong> — add it, tell us you already
+      have a barrier, opt out, or record a wood/other subfloor.</p>
+      <?php } ?>
+      <div class="zenx-quote-noprint">
+      <?php echo zen_draw_form('zenx_quote_barrier', ZenxQuoteManager::viewUrl($q)); ?>
+        <?php echo zen_draw_hidden_field('action', 'barrier'); ?>
+        <p>
+          <label>Install subfloor *
+            <select name="barrier_subfloor">
+              <option value="">Choose…</option>
+              <?php foreach (ZenxQuoteManager::barrierSubfloors() as $zqSubKey => $zqSubLabel) { ?>
+              <option value="<?php echo $e($zqSubKey); ?>"<?php echo $zqBarrier['subfloor'] === $zqSubKey ? ' selected' : ''; ?>><?php echo $e($zqSubLabel); ?></option>
+              <?php } ?>
+            </select></label>
+          <label>Install state
+            <select name="barrier_install_state">
+              <option value="">Choose…</option>
+              <?php foreach (ZenxQuoteManager::barrierStates() as $zqStateCode => $zqStateName) { ?>
+              <option value="<?php echo $e($zqStateCode); ?>"<?php echo $zqBarrier['install_state'] === $zqStateCode ? ' selected' : ''; ?>><?php echo $e($zqStateCode . ' — ' . $zqStateName); ?></option>
+              <?php } ?>
+            </select></label>
+        </p>
+        <p><label class="zenx-quote-payment-choice">
+          <input type="checkbox" name="barrier_ack" value="1">
+          <span><strong>Acknowledgment (for “already have” / opt out):</strong>
+          I already have a vapor barrier, <em>or</em> I understand click-lock flooring over concrete
+          generally needs a 6-mil vapor barrier under the flooring (manufacturer/warranty instruction)
+          and I choose not to add one, accepting that moisture damage without a barrier may not be
+          covered by the manufacturer warranty.</span>
+        </label></p>
+        <div class="zenx-quote-actions">
+          <?php if ($zqBarrier['can_add'] && !$zqBarrier['has_barrier_line']) { ?>
+          <button type="submit" name="barrier_choice" value="add" class="zenx-quote-btn zenx-quote-btn-primary">
+            Add <?php echo $e($zqBarrier['label']); ?> — <?php echo (int)$zqBarrier['needed_qty']; ?> roll<?php echo $zqBarrier['needed_qty'] === 1 ? '' : 's'; ?>, <?php echo $e(ZenxQuoteManager::money($zqBarrier['add_amount'])); ?></button>
+          <?php } ?>
+          <?php if ($zqBarrier['has_barrier_line']) { ?>
+          <button type="submit" name="barrier_choice" value="remove" class="zenx-quote-btn zenx-quote-btn-danger">
+            Remove <?php echo $e($zqBarrier['label']); ?></button>
+          <?php } ?>
+          <button type="submit" name="barrier_choice" value="already_have" class="zenx-quote-btn">
+            I already have a vapor barrier</button>
+          <button type="submit" name="barrier_choice" value="opt_out" class="zenx-quote-btn">
+            Opt out — no barrier</button>
+          <button type="submit" name="barrier_choice" value="not_needed" class="zenx-quote-btn">
+            Not needed — wood/other subfloor</button>
+        </div>
+      </form>
+      </div>
+    </div>
+  <?php } ?>
+
   <?php if (in_array($q['status'], ['sent', 'viewed', 'accepted'], true) && !ZenxQuoteManager::isExpired($q)) { ?>
     <div class="zenx-quote-box zenx-quote-noprint">
       <h2>Accept this quote</h2>
+      <?php if (!empty($zqBarrier['required'])) { ?>
+      <p><strong>One choice first:</strong> please make your <?php echo $e($zqBarrier['label']); ?>
+      choice in the box above before accepting.</p>
+      <?php } ?>
+      <?php if ($t['fee_percent'] > 0 && $t['payment_method'] === '') { ?>
+      <p><strong>You have not chosen a payment method yet — that is fine.</strong> Choose one below and the amount due now will update before you accept. Nothing is charged until you finish checkout.</p>
+      <?php } ?>
       <p>Accepting loads these items at the quoted prices and takes you to checkout to pay
-      <strong id="zqDueNowText"><?php echo $e(ZenxQuoteManager::money($t['due_now_payable'])); ?></strong><?php echo $t['balance'] > 0 ? ' now (' . $e(lcfirst($t['terms_label'])) . '), with ' . $e(ZenxQuoteManager::money($t['balance'])) . ' ' . $e(lcfirst($t['balance_label'])) : ' (paid in full)'; ?>.</p>
+      <strong id="zqDueNowText"><?php echo $t['fee_percent'] > 0 && $t['payment_method'] === '' ? 'the amount for the payment method you choose' : $e(ZenxQuoteManager::money($t['due_now_payable'])); ?></strong><?php echo $t['balance'] > 0 ? ' now (' . $e(lcfirst($t['terms_label'])) . '), with ' . $e(ZenxQuoteManager::money($t['balance'])) . ' ' . $e(lcfirst($t['balance_label'])) : ' (paid in full)'; ?>.</p>
       <?php echo zen_draw_form('zenx_quote_accept', ZenxQuoteManager::viewUrl($q)); ?>
         <?php echo zen_draw_hidden_field('action', 'accept'); ?>
         <?php if ($t['fee_percent'] > 0) { ?>
         <fieldset class="zenx-quote-payment">
-          <legend><strong>How will you be paying?</strong></legend>
+          <legend><strong>Choose how you will pay</strong></legend>
           <?php foreach (ZenxQuoteManager::paymentMethods() as $zqPayKey => $zqPayLabel) {
               $zqFee = ZenxQuoteManager::paymentFeeApplies($zqPayKey);
               $zqDue = $zqFee ? $t['due_now_with_fee'] : $t['due_now']; ?>
           <label class="zenx-quote-payment-choice">
             <input type="radio" name="payment_method" value="<?php echo $e($zqPayKey); ?>"
               data-due="<?php echo $e(ZenxQuoteManager::money($zqDue)); ?>"<?php echo $t['payment_method'] === $zqPayKey ? ' checked' : ''; ?> required>
-            <span><?php echo $e($zqPayLabel); ?><?php echo $zqFee
-                ? ' — adds ' . $e(ZenxQuoteManager::qty($t['fee_percent'])) . '% service fee (' . $e(ZenxQuoteManager::money($t['fee_due'])) . '), due now ' . $e(ZenxQuoteManager::money($zqDue))
-                : ' — no service fee, due now ' . $e(ZenxQuoteManager::money($zqDue)); ?></span>
+            <span><strong><?php echo $e($zqPayLabel); ?> — due now <?php echo $e(ZenxQuoteManager::money($zqDue)); ?></strong><?php echo $zqFee
+                ? ' (includes ' . $e(ZenxQuoteManager::qty($t['fee_percent'])) . '% service fee of ' . $e(ZenxQuoteManager::money($t['fee_due'])) . ')'
+                : ' (no service fee)'; ?></span>
           </label>
           <?php } ?>
           <p><small>No surprises at checkout: the service fee above is the only extra charge for paying by
@@ -183,15 +298,18 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
           <?php if ($t['balance'] > 0) { ?>The same <?php echo $e(ZenxQuoteManager::qty($t['fee_percent'])); ?>% applies to the balance if you pay it by <?php echo $e(implode(' or ', $zqFeeLabels)); ?>.<?php } ?></small></p>
         </fieldset>
         <script>
-        (function(){var radios=document.querySelectorAll('input[name="payment_method"]');
+        (function(){var barrierRequired=<?php echo !empty($zqBarrier['required']) ? 'true' : 'false'; ?>;
+        var radios=document.querySelectorAll('input[name="payment_method"]');
         var btn=document.getElementById('zqAcceptBtn');var due=document.getElementById('zqDueNowText');
-        function upd(){for(var i=0;i<radios.length;i++){if(radios[i].checked){
-          if(btn)btn.textContent='Accept & Pay '+radios[i].getAttribute('data-due');
-          if(due)due.textContent=radios[i].getAttribute('data-due');}}}
+          function upd(){var picked=false;for(var i=0;i<radios.length;i++){if(radios[i].checked){picked=true;
+          if(btn&&barrierRequired){btn.disabled=true;btn.textContent='Choose vapor barrier option above first';}
+          else if(btn){btn.disabled=false;btn.textContent='Accept & Pay '+radios[i].getAttribute('data-due');}
+          if(due)due.textContent=radios[i].getAttribute('data-due');}}
+          if(!picked&&btn){btn.disabled=true;btn.textContent=barrierRequired?'Choose vapor barrier option above first':'Choose a payment method above';}}
         for(var i=0;i<radios.length;i++){radios[i].addEventListener('change',upd);}upd();})();
         </script>
         <?php } ?>
-        <button type="submit" id="zqAcceptBtn" class="zenx-quote-btn zenx-quote-btn-primary zenx-quote-btn-large">Accept &amp; Pay <?php echo $e(ZenxQuoteManager::money($t['due_now_payable'])); ?></button>
+        <button type="submit" id="zqAcceptBtn" class="zenx-quote-btn zenx-quote-btn-primary zenx-quote-btn-large"<?php echo (!empty($zqBarrier['required']) || ($t['fee_percent'] > 0 && $t['payment_method'] === '')) ? ' disabled' : ''; ?>><?php echo !empty($zqBarrier['required']) ? 'Choose vapor barrier option above first' : ($t['fee_percent'] > 0 && $t['payment_method'] === '' ? 'Choose a payment method above' : 'Accept &amp; Pay ' . $e(ZenxQuoteManager::money($t['due_now_payable']))); ?></button>
       </form>
       <h3>Ask a question</h3>
       <?php echo zen_draw_form('zenx_quote_question', ZenxQuoteManager::viewUrl($q)); ?>
@@ -215,6 +333,9 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
 <?php } else { ?>
   <h1>Request a Quote</h1>
   <p>Tell us what you need and we will email you a priced quote with a link to accept and pay online.</p>
+  <?php if (ZenxQuoteManager::cfg('ALLOW_GUEST', 'true') === 'true') { ?>
+  <p>No account needed — logging in is optional and just pre-fills your details.</p>
+  <?php } ?>
 
   <?php if (!empty($zenxQuoteMine)) { ?>
     <h2>My Quotes</h2>
@@ -234,18 +355,35 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
     <?php echo zen_draw_hidden_field('action', 'request'); ?>
     <?php echo zen_draw_hidden_field('quote_source', ($zenxQuoteSource ?? 'form') === 'cart' ? 'cart' : 'form'); ?>
     <div class="zenx-quote-box">
-      <p><label>Your name *<br><input type="text" name="customer_name" size="40" required
+      <p><label><?php echo ZenxQuoteManager::requireFullName() ? 'Your full name *' : 'Your name *'; ?><br><input type="text" name="customer_name" size="40" required autocomplete="name" maxlength="128"<?php echo ZenxQuoteManager::requireFullName() ? ' placeholder="First and last name" pattern=".*\\S+\\s+\\S+.*" title="Please enter your first and last name"' : ''; ?>
         value="<?php echo $e($zenxQuoteContact['name'] ?? ''); ?>"></label></p>
       <p><label>Email *<br><input type="email" name="customer_email" size="40" required
         value="<?php echo $e($zenxQuoteContact['email'] ?? ''); ?>"></label></p>
       <p><label>Phone<?php echo ZenxQuoteManager::cfg('REQUIRE_PHONE', 'false') === 'true' ? ' *' : ''; ?><br>
         <input type="tel" name="customer_phone" size="40" value="<?php echo $e($zenxQuoteContact['phone'] ?? ''); ?>"></label></p>
       <p><label>Company<br><input type="text" name="customer_company" size="40" value="<?php echo $e($zenxQuoteContact['company'] ?? ''); ?>"></label></p>
+<?php if (ZenxQuoteManager::requireDeliveryAddress()) { ?>
+      <fieldset class="zenx-quote-address">
+        <legend>Delivery / job address *</legend>
+        <p>We need the full address so we can quote delivery or freight accurately.</p>
+        <p><label>Street address *<br><input type="text" name="delivery_street" size="40" required autocomplete="street-address" maxlength="128"
+          value="<?php echo $e($zenxQuoteContact['street'] ?? ''); ?>"></label></p>
+        <p><label>Town / city *<br><input type="text" name="delivery_city" size="40" required autocomplete="address-level2" maxlength="80"
+          value="<?php echo $e($zenxQuoteContact['city'] ?? ''); ?>"></label></p>
+        <p><label>State *<br><input type="text" name="delivery_state" size="12" required autocomplete="address-level1" maxlength="32" placeholder="e.g. FL"
+          value="<?php echo $e($zenxQuoteContact['state'] ?? ''); ?>"></label>
+        &nbsp;<label>ZIP code *<br><input type="text" name="delivery_zip" size="12" required autocomplete="postal-code" maxlength="12" inputmode="numeric"
+          value="<?php echo $e($zenxQuoteContact['zip'] ?? ''); ?>"></label></p>
+      </fieldset>
+<?php } ?>
       <p><label>Needed by<br><input type="date" name="needed_by"></label>
       &nbsp;<label>Delivery or pickup<br>
         <select name="fulfillment">
           <option value="either">Either</option>
+<?php if (ZenxQuoteManager::fulfillmentDeliveryOffered()) { ?>
           <option value="delivery">Delivery</option>
+<?php } ?>
+          <option value="ship_freight">Ship it (freight)</option>
           <option value="pickup">Pickup</option>
         </select></label></p>
     </div>
@@ -266,10 +404,10 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
           <td><?php if (!empty($line['is_area'])) { $cov = (float)($line['coverage_sqft'] ?? 0); ?>
             <label>Square feet to cover *<br>
             <input type="number" name="line_area[]" class="zenx-quote-area-input" step="any" min="0" size="8" required
-              placeholder="e.g. 500" value="<?php echo ($line['area_sqft'] ?? 0) > 0 ? $e(ZenxQuoteManager::qty($line['area_sqft'])) : ''; ?>"
+              placeholder="e.g. 500" value="<?php echo ($line['area_sqft'] ?? 0) > 0 ? $e(ZenxQuoteManager::qtyInput($line['area_sqft'])) : ''; ?>"
               data-coverage="<?php echo $e($cov); ?>" data-mode="<?php echo (int)($line['area_mode'] ?? 0); ?>"></label>
             <label>Waste %<br><input type="number" name="line_waste[]" class="zenx-quote-waste-input" step="any" min="0" max="50" size="5"
-              value="<?php echo $e(ZenxQuoteManager::qty($line['waste_percent'] ?? ZenxQuoteManager::areaWastePercent())); ?>"></label>
+              value="<?php echo $e(ZenxQuoteManager::qtyInput($line['waste_percent'] ?? ZenxQuoteManager::areaWastePercent())); ?>"></label>
             <input type="hidden" name="line_qty[]" value="1">
             <?php if ($cov > 0 && (int)($line['area_mode'] ?? 0) === 2) { ?>
               <span class="zenx-quote-area-note">Sold by the carton: <?php echo $e(ZenxQuoteManager::qty($cov)); ?> sq ft per carton.</span>
@@ -280,7 +418,7 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
               <span class="zenx-quote-area-note">Priced by square foot.</span>
             <?php } ?>
           <?php } else { ?>
-            <label>Qty<br><input type="number" name="line_qty[]" step="any" min="0" size="6" value="<?php echo $e(ZenxQuoteManager::qty($line['qty'] ?? 1)); ?>"></label>
+            <label>Qty<br><input type="number" name="line_qty[]" step="any" min="0" size="6" value="<?php echo $e(ZenxQuoteManager::qtyInput($line['qty'] ?? 1)); ?>"></label>
             <input type="hidden" name="line_area[]" value="0"><input type="hidden" name="line_waste[]" value="">
           <?php } ?></td>
           <td><input type="text" name="line_note[]" size="24" value="<?php echo $e($line['note'] ?? ''); ?>"></td>
@@ -289,7 +427,7 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
       </tbody></table></div>
     <p><button type="button" class="zenx-quote-btn zenx-quote-btn-secondary" id="zenx-quote-add-line">Add another item</button></p>
     <p><label>Notes for us<br><textarea name="notes" rows="4" cols="70"
-      placeholder="Sizes, colors, job details, delivery address area, anything that helps us price it right"></textarea></label></p>
+      placeholder="Sizes, colors, job details, anything that helps us price it right"></textarea></label></p>
     <p><button type="submit" class="zenx-quote-btn zenx-quote-btn-primary zenx-quote-btn-large">Send quote request</button></p>
   </form>
   <style>

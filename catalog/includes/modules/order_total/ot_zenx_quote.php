@@ -6,6 +6,9 @@
  * due (deposit or full), absorbing catalog price / shipping / tax
  * drift since the quote was sent. No card data is handled here.
  */
+if (!defined('IS_ADMIN_FLAG')) {
+    die('Illegal Access');
+}
 class ot_zenx_quote
 {
     public $title;

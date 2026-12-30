@@ -176,7 +176,7 @@ square feet, sees a live estimate (square feet + configurable waste %
 — **Area Waste %**, default 5 — and estimated boxes from the
 product's coverage; estimate only, no price is shown or promised),
 then answers: current floor, installation vs materials only, stairs
-(+ step count), transitions/moldings needed (Yes reveals the types — check each type needed and enter how many of that type, with a live total — plus lengths/notes), **how do you want to get it?** (pickup at store / delivery to job site / ship it (freight) / not sure yet — asked for installation and materials-only alike, nothing preselected; delivery/ship reveal the delivery town + ZIP, both required, pickup asks only an optional town with no ZIP, not sure makes town/ZIP optional), name/phone/
+(+ step count), transitions/moldings needed (Yes reveals the types — check each type needed and enter how many of that type, with a live total — plus lengths/notes), product add-ons that match the product category (each asked Yes / No / Not sure — e.g. tile asks thinset and grout, carpet asks pad, hardwood asks glue, vinyl plank asks Visqueen — plus optional details), **how do you want to get it?** (pickup at store / delivery to job site / ship it (freight) / not sure yet — asked for installation and materials-only alike, nothing preselected; delivery/ship reveal the delivery town + ZIP, both required, pickup asks only an optional town with no ZIP, not sure makes town/ZIP optional), name/phone/
 email (pre-filled from the account when logged in), an optional room
 photo, and notes. For the photo the customer can tap **Take a photo**
 to snap one with their phone camera, or **Upload a picture** to choose
@@ -229,7 +229,7 @@ Step by step:
      checkboxes, yes/no, date, photo (camera snap or upload), plus
      built-ins with special behavior — room size + boxes estimate,
      stairs + step count, transitions/moldings with a quantity per
-     type, how do you want to get it (pickup/delivery/ship/not sure,
+     type, product add-ons by category, how do you want to get it (pickup/delivery/ship/not sure,
      with the town/ZIP rules), town/ZIP, and contact details
      (name/phone/email — always shown, cannot be deleted, can be
      moved).
@@ -249,13 +249,33 @@ Step by step:
    button to test the popup exactly as a customer sees it.
 4. **Presets** replace the whole form after you tick the confirmation
    box: **Flooring questionnaire** (room size/boxes, current floor,
-   installation, fulfillment, stairs, transitions, town/ZIP, contact,
+   installation, fulfillment, stairs, transitions, product add-ons
+   (when Ask: product add-ons is on), town/ZIP, contact,
    room photo, notes), **Generic quote** (what/quantity/date/
    location/contact/photo/notes), or **Blank** (contact + notes).
 5. **Export / import**: copy the JSON (or download the file) to back
    the form up or copy it to another store; paste or upload it under
    Import to restore. Import is validated and replaces the current
    questions after confirmation.
+
+**Product add-ons:** add the **Built-in: product add-ons by
+category** question to the form, then set **Settings > Popup
+questions > Product add-on questions**, one rule per line:
+`category IDs | question | summary label | excluded names`.
+Category IDs are trees matched on the product's master-category
+path; excluded names prune a branch. Examples:
+`17 | Do you need thinset quoted? | Thinset`,
+`17 | Do you need grout quoted? | Grout`,
+`12 | Do you need carpet pad quoted? | Carpet pad`,
+`16 | Do you need hardwood glue quoted? | Hardwood glue`, and
+`13 | Do you need Visqueen (6-mil vapor barrier) quoted? | Visqueen | Glue Down`.
+Each matching add-on is asked **Yes, quote it / No / Not sure**
+(required when the form question is required) with an optional
+details box (grout color, pad thickness, glue type...). Answers
+show in admin, emails and the customer quote page for staff to
+price; nothing is added or priced automatically. Products with no
+matching rule hide the question entirely, and blank rules (the
+fresh-install default) ask nothing.
 
 Answers are stored on each quote with the question labels as they
 were when the customer answered, and show in the admin quote, the
@@ -264,7 +284,8 @@ customer's quote page. Editing the form later never changes old
 quotes.
 
 Limits: at most 60 questions; one each of photo, room size, stairs,
-transitions, fulfillment, town/ZIP and contact; quantities 1–500;
+transitions, product add-ons, fulfillment, town/ZIP and contact;
+quantities 1–500;
 photos are images only (JPG/PNG/WebP/GIF), size-limited by the Room
 Photo Max Size setting, re-encoded and stored with script execution
 denied. The button label, placement (beside/replace Add to Cart),
@@ -302,6 +323,14 @@ Accepted-quote checkout shipping is fixed by the quote: pickup shows **Store Pic
 
 
 ## Payment terms (v1.2.2)
+
+If you only install locally, set **Installation service area**
+(Settings > Popup questions) to a comma list of ZIP codes, ZIP
+prefixes ending in `*` (e.g. `346*`), and/or town names. Outside
+that area the popup removes the installation choice, quotes
+materials only with an explanatory note, and treats delivery as
+freight for admin; the server enforces it even if the popup is
+bypassed. Blank (the default) offers installation everywhere.
 
 Due-now follows the customer's installation answer: **materials only**
 (pickup, delivery or ship — no installation) is **Due now (paid in
@@ -432,3 +461,224 @@ scope is set). A cart holding only tools/supplies no longer offers a
 quote; a mixed cart still does, and all its lines carry into the
 quote. Shops with blank button categories keep the button on every
 non-empty cart. No setting changed.
+
+## v1.2.14 (2026-12-23) — quantity totals: boxes, sq ft, weight
+
+Every quote now carries a quantity summary computed from its lines:
+**Total boxes/cartons**, **Total sq ft** and **Total weight (lb)**.
+Carton lines count their cartons and cartons x coverage square feet;
+square-foot lines count their square feet (and whole cartons when
+coverage is known); each lines count neither. Weight prefers a
+per-carton weight stated in the product description (for example
+"45 LB per CT"), otherwise catalog weight — per square foot for
+area-sold products, per unit otherwise, the same convention the
+shipping rating panel uses (the panel now prefers the stated carton
+weight too, so its total matches the quote). The summary shows in
+admin quote detail under Items & pricing (and updates live as
+quantities, coverage or area are edited, on the New quote screen
+too), on the customer quote page in the totals box, and in the
+quote email and PDF/print copy. Staff see partial totals marked
+partial when a line has no catalog weight or its cartons are still
+to be confirmed; customer copies only show a total when every line
+it covers could be counted — nothing is guessed. No setting added,
+removed or changed; no database change.
+
+## v1.2.15 (2026-12-23) — destination address / state / tax / freight choices
+
+The rating panel no longer prefills the destination state from a
+shop-wide default. Destination comes from the customer's
+questionnaire town/ZIP, a customer-account address picker, or
+manual entry with a state dropdown; typing a ZIP fills in its
+state, and a ZIP/state mismatch is corrected on open with a
+warning and blocks rating, saving and sending until town, state
+and ZIP agree. Each quote gets a **Tax choice** — Auto from
+destination state (charge only in the shop tax/home state, exempt
+out of state), Charge tax, or Tax exempt — synced with the Tax
+Exempt button and re-resolved on the server at save. The former
+"Rating Destination State Default" setting is now **Shop Tax /
+Home State** (same setting, value kept). Ships-from shows the
+auto origin Elite picked from the item manufacturer/vendor, a
+saved ships-from sticks when the quote is reopened, and a live
+**Route** summary shows origin vendor/town/state/ZIP, destination,
+destination type, liftgate and the chosen carrier; rate results
+show the same route. New quote gains destination town/state/ZIP/
+address and Tax choice. No database change.
+
+## v1.2.17 (2026-12-23) — rating weight box + pallet consolidation
+
+Total weight (and every other number box) no longer shows blank at
+1,000 or more: the value was formatted with a thousands separator
+(3,964), which is invalid in a number input, so the browser emptied
+the box even though rating used the computed weight. Number boxes
+now get a separator-free value; on-screen text keeps commas. The
+pallet estimate consolidates the way Elite freight does: light
+lines under 150 lb (transitions, moldings) ride the heaviest
+line's pallet(s) instead of adding their own, so 88 cartons at
+963.6 sq ft/pallet (55 cartons) plus 2 transitions is 2 pallets,
+not 3. The sq ft/cartons-per-pallet and rider lines show under
+Pallets and per line, and a staff-typed pallet count now applies
+on multi-line quotes too. No database or setting change.
+
+## v1.2.18 (2026-12-23) — payment authorization form buttons
+
+Quote detail gains a **Payment forms** card: **Send check form** and
+**Send credit card form**. Each opens a preview of the exact email
+(recipient, subject, body, attachment name) with an optional staff
+note — nothing sends until **Confirm — send form email**.
+
+The email lays out the customer's choices with clear totals:
+1. the attached form (check = amount due now with no service fee,
+   saving the fee; credit card form = due now including the fee),
+2. Zelle at the no-fee total when a checkout Zelle pay-to is
+   configured — quote number in the memo, a warning that bank daily
+   Zelle limits may require splitting a large payment over more
+   than one day (check avoids the limit), released once the full
+   amount arrives, and
+3. pay online by card/PayPal through the quote pay link at the
+   fee-included total.
+
+The attached one-page PDF is quote-specific (customer, quote
+number, amount authorized, balance/fee where they apply; bank/card
+fields blank to complete and sign) and tells the customer not to
+return it by regular email. Sends are logged in the quote timeline.
+No database or setting change.
+
+## v1.2.19 (2026-12-23) — vapor barrier (Visqueen) add / opt-out choice
+
+Quotes containing click-lock flooring (configurable trigger category
+trees, by master category, moldings/glue-down branches prunable by
+name) now carry a clear vapor barrier choice on the customer quote
+page, in quote email/PDF, and in a **Vapor barrier** card on admin
+quote detail. It is generic and opt-in: fresh installs have it off
+with no product/categories set (Settings > 8. Vapor barrier
+(Visqueen): label, product ID or model, roll coverage, trigger
+categories, excluded category names, product IDs that already count
+as a barrier, high-moisture states, require-choice toggle).
+
+The logic keys on the **install subfloor** (concrete / wood / other /
+not sure) plus the quoted product. A 6-mil sheet over an existing
+slab under click-lock flooring is a manufacturer/warranty/install
+instruction — the wording says so and never claims building code
+requires it (code vapor retarders sit under a new slab). Install
+state only changes emphasis: high-moisture states (e.g. FL) get a
+stronger recommendation; over concrete the choice applies in every
+state. Staff can set subfloor/state on the quote; the customer
+confirms them with their choice.
+
+Customer choices, required before accept/pay (and before
+convert-to-order) when the toggle is on:
+
+- **Add** — rolls = quote flooring sq ft / roll coverage, rounded
+  up, at the current catalog price. Totals, tax (barrier amount
+  only; exempt stays $0), amount due and service-fee totals update
+  immediately. The line carries catalog weight for rating; if
+  shipping/freight was already priced, it is flagged for staff
+  re-rate/confirmation before shipping instead of silently staying
+  final, and the customer is told so.
+- **I already have a vapor barrier** — declaration recorded.
+- **Opt out** — acknowledgment recorded (moisture damage without a
+  barrier may not be covered by the manufacturer warranty).
+- **Not needed — wood/other subfloor** — subfloor recorded, no
+  acknowledgment required.
+
+Admin can add/remove/record any choice on the customer's behalf,
+save subfloor/state only, and clear the freight flag after
+re-rating. Choices, subfloor, state, acknowledgment text/time/by
+and a quantity/price/weight snapshot are stored on the quote, shown
+in email/PDF, logged in the timeline, and carried into the order
+(product line, or acknowledgment in order history). Already-sent
+quotes show the choice dynamically when opened — nothing is
+rewritten or re-emailed — until accepted/converted. Installer adds
+six barrier columns and ten settings; existing quotes start with no
+choice recorded and totals untouched.
+
+
+## v1.2.20
+
+- Customer transition/molding choices (type + quantity) auto-match the molding in the flooring's collection/color and are added as priced quote lines when unambiguous; quote detail has an **Add matched moldings to items** button for existing quotes. Ambiguous matches are never guessed — staff adds by model.
+- Stock: accepted quotes checking out normally deduct stock through core checkout (carton lines deduct total coverage sq ft). Direct convert-to-order now deducts the same way when STOCK_LIMITED is on.
+
+## v1.2.21
+
+- Sent quote emails list three payment choices before the pay link:
+  check (no service fee, Check Authorization form attached — the Credit
+  Card Authorization form is attached too), Zelle (no service fee), then
+  card/PayPal online including the service fee. Settings > Pricing &
+  terms > *Attach check + credit card forms to quote email* turns the
+  attachments off. Reminder emails repeat the three choices.
+
+## v1.2.22 (2026-12-23)
+
+Compatibility widened to Zen Cart 2.0.0-2.2.3 (PHP 8.0+). Installer configuration key/group writes now fall back on 2.0.0 and use the 2.0.1 string-title group signature. No settings or data changes; upgrade via Plugin Manager as usual and delete the old version folder afterwards.
+
+## v1.2.23 (2026-12-23)
+
+Sending a quote (including Revise & resend) now marks the customer **contacted** in zenX Cart Abandonment when that module is installed, so their still-open cart shows Contacted there instead of Uncontacted and is not queued for an abandonment reminder. Guest quotes are matched to a customer account by email. It is best-effort: with no Cart Abandonment module or no matching account, sending works exactly as before. No settings or database change; upgrade via Plugin Manager and delete the old version folder afterwards.
+
+## v1.2.25 (2026-12-23)
+
+Product add-on questions in the popup. New **Built-in: product
+add-ons by category** form question plus **Settings > Popup
+questions > Product add-on questions** (one rule per line:
+`category IDs | question | summary label | excluded names`; blank,
+the default, asks nothing). Matching products ask each add-on
+**Yes, quote it / No / Not sure** — e.g. tile: thinset and grout;
+carpet: pad; hardwood: glue; vinyl plank: Visqueen with
+`Glue Down` pruned — required when the form question is required,
+with an optional details box. Answers store on the quote with label
+snapshots (admin, emails, customer page) for staff to price;
+nothing is added or priced automatically, and non-matching products
+hide the question entirely. Saved forms add the built-in question in
+the Form builder (Ask: product add-ons seeds unsaved forms and the
+Flooring preset). Installer adds three settings; no database change.
+
+## v1.2.28 (2026-12-29)
+
+- Odd input (lists where one value is expected) on the quote page no longer raises PHP warnings.
+- The full quote form now allows 5 requests per visitor per hour, the same as the popup.
+- The plugin's PHP files answer a direct web request with "Illegal Access".
+- Removed calls that PHP 8.5 reports as deprecated.
+- Version list now includes Zen Cart 2.0.2, 2.1.1 and 2.2.0.
+
+No database change.
+
+## v1.2.27 (2026-12-29)
+
+**Preview email** button beside **Save & send quote**: saves your edits,
+then shows the exact email the customer will get — recipient, subject,
+body and attachment names. **Confirm** sends it, **Cancel** sends
+nothing. Preview and send share one builder, so what you preview is
+what goes out.
+
+**Discount % off subtotal** box above Discount ($ amount): type a
+percent and the dollar discount fills in live (percent of the lines
+subtotal; shipping and tax are not discounted); type dollars directly
+and the percent clears. The server re-converts on save. This is
+separate from **Deposit %**, which is the share due now.
+
+Two new optional settings, both **off by default**: **Require Full
+Name** (first and last name; initials alone are rejected) and
+**Require Delivery Address** (street, city, state and ZIP on the
+quote form and the product-page popup, pickup included). Login stays
+optional either way — signing in only pre-fills name, email, phone,
+company and the default address. Staff-created admin quotes are
+exempt. Installer adds two settings; no database change.
+
+## v1.2.26 (2026-12-23)
+
+Delivery choice can be taken off, and no installation line outside
+the service area. New **Settings > Fulfillment labels > Offer the
+delivery-to-job-site choice** (default Yes, as before). Turn it off
+if you always ship freight: the choice leaves the popup and the
+full quote form (saved forms included, no form edit needed —
+turning it back on restores it exactly as saved), a delivery answer
+posted anyway (old cached popup, full form) is stored as **Ship it
+(freight)** instead of local delivery, and older quotes read as
+freight instead of delivery. Staff-side admin fulfillment types
+(Local delivery / Installation job site) are unaffected. Outside
+the installation service area the stored quote no longer carries an
+installation line at all (the answer still becomes materials only
+so payment terms follow, and a delivery choice is stored as
+freight); older outside-area quotes hide the installation line and
+read as freight too, without rewriting stored answers. Installer
+adds one setting; no database change.
