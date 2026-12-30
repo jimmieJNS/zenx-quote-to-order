@@ -4233,6 +4233,15 @@ class ZenxQuoteManager
             }
             return ['url' => $base !== '' ? $base . $rel : '', 'path' => ''];
         }
+        // Prefer the core email logo (EMAIL_LOGO_FILENAME in
+        // email/) so quote documents use the exact same logo file
+        // as the core email shell; template logos are the fallback.
+        if ($root !== '' && defined('EMAIL_LOGO_FILENAME')
+            && trim((string)EMAIL_LOGO_FILENAME) !== '') {
+            $emailLogo = $root . 'email/'
+                . ltrim(trim((string)EMAIL_LOGO_FILENAME), '/');
+            if (is_file($emailLogo)) return $fromPath($emailLogo);
+        }
         $names = [];
         foreach (['ZENX_TPL_LOGO_FILE', 'JNS_TPL_LOGO_FILE',
                   'HEADER_LOGO_IMAGE', 'HEADER_LOGO_FILENAME'] as $const) {
@@ -4296,7 +4305,7 @@ class ZenxQuoteManager
      * only, table layout, so mail clients render it as sent.
      */
     public static function brandedEmailHtml(string $heading, string $bodyHtml,
-        string $signOff = ''): string
+        string $signOff = '', bool $withHeader = true): string
     {
         [$name, $addressLines, $phone] = self::storeHeader();
         [$accent] = self::docAccent();
@@ -4317,13 +4326,20 @@ class ZenxQuoteManager
             : '<div style="font-size:15px;font-weight:bold;color:' . $accent
                 . ';text-align:right">' . self::e($heading) . '</div>';
         $footer = $signOff !== '' ? $signOff : $name;
-        return '<div style="font-family:Arial,Helvetica,sans-serif;color:#222;'
-            . 'max-width:680px;margin:0 auto;padding:8px">'
-            . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
+        // Sent mail goes through zen_mail(), whose core email
+        // template already renders the store header (identity +
+        // logo) once; email callers pass $withHeader=false so the
+        // header is not duplicated. Admin previews keep it.
+        $headerHtml = $withHeader
+            ? '<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
             . '<td style="vertical-align:top;padding-right:16px">' . $left . '</td>'
             . '<td style="vertical-align:top;text-align:right" align="right">' . $right . '</td>'
             . '</tr></table>'
             . '<div style="height:4px;background:' . $accent . ';margin:14px 0 18px"></div>'
+            : '';
+        return '<div style="font-family:Arial,Helvetica,sans-serif;color:#222;'
+            . 'max-width:680px;margin:0 auto;padding:8px">'
+            . $headerHtml
             . '<h2 style="font-size:19px;color:' . $accent . ';margin:0 0 14px">'
             . self::e($heading) . '</h2>'
             . $bodyHtml
@@ -4981,7 +4997,7 @@ class ZenxQuoteManager
      * date, customer quote link, and store contact. Returns
      * [subject, body] so Settings preview can render it unsent.
      */
-    public static function reminderEmailText(array $quote, string $kind): array
+    public static function reminderEmailText(array $quote, string $kind, bool $withHeader = true): array
     {
         $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
         $fromName = trim(self::cfg('REMINDER_FROM_NAME', ''));
@@ -5094,7 +5110,7 @@ class ZenxQuoteManager
         $heading = ($kind === 'expired' ? 'Quote expired — we can refresh it'
             : 'Friendly reminder') . ' — quote ' . $quote['quote_number'];
         return [$subject, implode("\n", $lines),
-            self::brandedEmailHtml($heading, $bodyHtml, $fromName)];
+            self::brandedEmailHtml($heading, $bodyHtml, $fromName, $withHeader)];
     }
 
     /** Itemized lines in the sent quote email? (default on) */
@@ -5121,7 +5137,7 @@ class ZenxQuoteManager
      * a not-yet-sent quote pass a copy with status 'sent' so the
      * subject matches the sent email.
      */
-    public static function sentQuoteEmail(array $quote): array
+    public static function sentQuoteEmail(array $quote, bool $withHeader = true): array
     {
         $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
         $subject = $store . ' quote ' . $quote['quote_number'] . ' — '
@@ -5198,7 +5214,7 @@ class ZenxQuoteManager
             $bodyHtml .= self::emailParagraph(self::cleanCustomerText($terms, true));
         }
         $html = self::brandedEmailHtml('Quote ' . $quote['quote_number'],
-            $bodyHtml);
+            $bodyHtml, '', $withHeader);
         return [$subject, implode("\n", $lines), $attachments, $html];
     }
 
@@ -5206,13 +5222,13 @@ class ZenxQuoteManager
     {
         if (!$force && self::cfg('EMAIL_CUSTOMER', 'true') !== 'true') return false;
         if ($kind === 'reminder' || $kind === 'expired') {
-            [$subject, $body, $html] = self::reminderEmailText($quote, $kind);
+            [$subject, $body, $html] = self::reminderEmailText($quote, $kind, false);
             $fromName = trim(self::cfg('REMINDER_FROM_NAME', ''));
             return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
                 $subject, $body, $fromName, [], $html);
         }
         if ($kind === 'sent') {
-            [$subject, $body, $attachments, $html] = self::sentQuoteEmail($quote);
+            [$subject, $body, $attachments, $html] = self::sentQuoteEmail($quote, false);
             return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
                 $subject, $body, '', $attachments, $html);
         }
@@ -5259,7 +5275,7 @@ class ZenxQuoteManager
      * $kind: check | credit_card. Preview and send share this text so
      * what staff proof is exactly what the customer gets.
      */
-    public static function paymentFormEmail(array $quote, string $kind, string $note = ''): array
+    public static function paymentFormEmail(array $quote, string $kind, string $note = '', bool $withHeader = true): array
     {
         $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
         $t = self::totals($quote, self::items((int)$quote['quote_id']));
@@ -5353,7 +5369,7 @@ class ZenxQuoteManager
         $bodyHtml .= self::emailParagraph('Any questions, just reply to '
             . 'this email or call us.');
         $html = self::brandedEmailHtml($formName . ' — quote '
-            . $quote['quote_number'], $bodyHtml);
+            . $quote['quote_number'], $bodyHtml, '', $withHeader);
         return [$subject, implode("\n", $lines), $file, $html];
     }
 
@@ -5482,7 +5498,7 @@ class ZenxQuoteManager
             return [false, 'This quote has no valid customer email address.'];
         }
         if (self::items($quoteId) === []) return [false, 'Add at least one line first.'];
-        [$subject, $body, $file, $html] = self::paymentFormEmail($quote, $kind, $note);
+        [$subject, $body, $file, $html] = self::paymentFormEmail($quote, $kind, $note, false);
         $pdf = self::paymentFormPdf($quote, $kind);
         $from = defined('EMAIL_FROM') && trim((string)EMAIL_FROM) !== ''
             ? (string)EMAIL_FROM

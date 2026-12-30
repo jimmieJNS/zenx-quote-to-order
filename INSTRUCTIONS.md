@@ -632,6 +632,10 @@ hide the question entirely. Saved forms add the built-in question in
 the Form builder (Ask: product add-ons seeds unsaved forms and the
 Flooring preset). Installer adds three settings; no database change.
 
+## v1.2.34 (2026-12-30)
+
+Sent quote, reminder and payment-form emails start at their heading; the core zen_mail template renders the store identity/logo header once, so it is no longer duplicated (admin Preview still shows the header). Document logo resolution prefers the core email logo (EMAIL_LOGO_FILENAME), so email, quote PDF and forms use the same logo file as core mail.
+
 ## v1.2.33 (2026-12-30)
 
 - **Branded customer documents.** The quote email now sends a branded
