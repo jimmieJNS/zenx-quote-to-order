@@ -12,8 +12,40 @@ class zcObserverZenxQuote extends base
 {
     public function __construct()
     {
+        $this->guardQuoteCheckout();
         $this->attach($this, ['NOTIFY_FOOTER_END', 'NOTIFY_CHECKOUT_PROCESS_AFTER_ORDER_CREATE', 'NOTIFY_SHIPPING_MODULE_GET_ALL_QUOTES', 'NOTIFY_SHIPPING_MODULE_CALCULATE_CHEAPEST']);
     }
+    /**
+     * Runs on every storefront request while an accepted quote is in the
+     * session: drops the quote price when it no longer matches, and keeps
+     * coupons and gift certificates out of a quote checkout.
+     */
+    private function guardQuoteCheckout(): void
+    {
+        global $messageStack, $current_page_base;
+        if (empty($_SESSION['zenx_quote_checkout']['quote_id'])) return;
+        if (!class_exists('ZenxQuoteManager')) require_once __DIR__ . '/../ZenxQuoteManager.php';
+        $page = (string)($current_page_base ?? ($_GET['main_page'] ?? ''));
+        $inCheckout = strpos($page, 'checkout') === 0 && $page !== 'checkout_success';
+        $problem = ZenxQuoteManager::checkoutProblem();
+        if ($problem !== '') {
+            ZenxQuoteManager::clearCheckout();
+            if (isset($messageStack) && is_object($messageStack)) {
+                $messageStack->add_session($inCheckout ? 'checkout_shipping' : 'header', $problem, 'caution');
+            }
+            if ($inCheckout) {
+                zen_redirect(zen_href_link(FILENAME_CHECKOUT_SHIPPING, '', 'SSL'));
+            }
+            return;
+        }
+        // The quoted price is final: a coupon or gift certificate would
+        // be used up without lowering it.
+        unset($_SESSION['cc_id'], $_SESSION['cot_gv'], $_POST['dc_redeem_code'], $_POST['cot_gv']);
+        if ($page === 'checkout_payment' && isset($messageStack) && is_object($messageStack)) {
+            $messageStack->add('checkout_payment', 'Coupons and gift certificates cannot be used when paying a quote. Your balance and codes are not touched.', 'caution');
+        }
+    }
+
     public function update(&$class, $eventID, $paramsArray = [], &$param2 = null)
     {
         if ($eventID === 'NOTIFY_CHECKOUT_PROCESS_AFTER_ORDER_CREATE') {
@@ -183,7 +215,7 @@ fieldset.zqq-field{border:0;padding:0}
 <?php } ?>
 </style>
 <?php if ($questionnaire) { ?>
-<div class="zqq-overlay" id="zqqOverlay" data-zenx-quote-version="1.2.29" hidden>
+<div class="zqq-overlay" id="zqqOverlay" data-zenx-quote-version="1.2.31" hidden>
   <div class="zqq-modal" role="dialog" aria-modal="true" aria-labelledby="zqqTitle" aria-describedby="zqqIntro">
     <div class="zqq-head">
       <h2 id="zqqTitle"><?php echo $e(ZenxQuoteManager::questionnaireTitle()); ?></h2>

@@ -97,7 +97,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['zenx_action'] ?? '') === '
     $name = substr(trim((string)($_POST['customer_name'] ?? '')), 0, 128);
     $email = substr(trim((string)($_POST['customer_email'] ?? '')), 0, 255);
     $phone = substr(trim((string)($_POST['customer_phone'] ?? '')), 0, 64);
-    if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+    if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) || preg_match('/[<>"\s\\\\]/', $email)) {
         $fail('Please enter your name and a valid email address.');
     }
     if (ZenxQuoteManager::requireFullName() && !ZenxQuoteManager::isFullName($name)) {

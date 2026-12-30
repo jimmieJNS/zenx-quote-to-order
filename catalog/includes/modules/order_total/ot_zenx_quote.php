@@ -36,6 +36,8 @@ class ot_zenx_quote
     {
         global $order, $currencies;
         if (!$this->enabled || empty($_SESSION['zenx_quote_checkout'])) return;
+        if (!class_exists('ZenxQuoteManager')) require_once __DIR__ . '/../../classes/ZenxQuoteManager.php';
+        if (ZenxQuoteManager::checkoutProblem() !== '') return;
         $due = round((float)($_SESSION['zenx_quote_checkout']['due_now'] ?? 0), 2);
         // Service fee exactly once: the checkout payment-module fee
         // module (sort order before this one) already added its fee

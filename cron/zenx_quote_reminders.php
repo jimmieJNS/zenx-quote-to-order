@@ -61,7 +61,12 @@ require $storeRoot . '/includes/application_top.php';
 
 if (!class_exists('ZenxQuoteManager')) {
     $managers = glob($storeRoot . '/zc_plugins/ZenxQuote/v*/catalog/includes/classes/ZenxQuoteManager.php') ?: [];
-    sort($managers);
+    usort($managers, static function ($a, $b) {
+        // v1.2.30 is newer than v1.2.9: compare as versions, not text.
+        preg_match('~/ZenxQuote/v([0-9.]+)/~', $a, $x);
+        preg_match('~/ZenxQuote/v([0-9.]+)/~', $b, $y);
+        return version_compare($x[1] ?? '0', $y[1] ?? '0');
+    });
     $manager = end($managers);
     if ($manager) require_once $manager;
 }

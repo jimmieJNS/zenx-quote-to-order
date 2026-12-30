@@ -109,7 +109,8 @@ class ZenxQuoteManager
             $text = $decoded;
         }
         $text = preg_replace('/<br\s*\/?>/i', "\n", $text) ?? $text;
-        $text = strip_tags($text);
+        // Real tags only: strip_tags() would also cut "<2 weeks".
+        $text = preg_replace('/<!--.*?-->|<\/?[A-Za-z][^<>]*>/s', '', $text) ?? $text;
         $text = str_replace(["\xc2\xa0", '&nbsp;'], ' ', $text);
         // Drop any entity that survived decoding rather than printing it.
         $text = preg_replace('/&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);/i', '', $text) ?? $text;
@@ -121,23 +122,23 @@ class ZenxQuoteManager
         }
         return trim(preg_replace('/\s+/u', ' ', $text) ?? $text);
     }
-    /** True when text reads as staff-only working notes. */
-    private static function hasInternalWording(string $text): bool
-    {
-        return (bool)preg_match('/\b(confirm|assumption|assumed|internal|flag|do not send|'
-            . 'cost|markup|profit|dealer|prior portal|not in (the )?catalog|to choose|tbd|'
-            . 'before sending|staff|verify|per jimmie|free sink|estimated sticks|no tax)\b/i', $text)
-            || (bool)preg_match('/\bvia\s+[A-Z][A-Za-z&.-]+/', $text);
-    }
     /**
-     * Customer-safe line note. The admin field is labelled as shown
-     * to the customer, but older quotes sometimes carry staff
-     * working notes there; those are withheld from email/PDF/page.
+     * True only for text clearly meant for staff: marked "Internal:"
+     * or "Staff:", or saying not to send it. Line notes also hide
+     * cost and margin remarks left on older quotes.
      */
+    private static function hasInternalWording(string $text, bool $lineNote = false): bool
+    {
+        if (preg_match('/^\s*(internal|staff)( only| note)?\s*[:\-]|\b(do not send|staff only|internal only)\b/i', $text)) {
+            return true;
+        }
+        return $lineNote && preg_match('/\b(our cost|dealer (cost|price)|markup|profit|margin|prior portal)\b/i', $text);
+    }
+    /** Line note as the customer sees it ('' when it is a staff note). */
     public static function customerLineNote(array $item): string
     {
         $note = self::cleanCustomerText($item['note'] ?? '');
-        return ($note === '' || self::hasInternalWording($note)) ? '' : $note;
+        return ($note === '' || self::hasInternalWording($note, true)) ? '' : $note;
     }
     /** Customer message with entities decoded and staff lines withheld. */
     public static function customerMessageText(array $quote): string
@@ -154,10 +155,12 @@ class ZenxQuoteManager
     public static function isServiceLineName(string $name): bool
     {
         $n = strtolower(self::cleanCustomerText($name));
-        if (preg_match('/\b(kit|kits|supplies|supply|material|materials)\b/', $n)) return false;
-        return (bool)preg_match('/\b(labor|labour|installation|installing|demo|demolition|'
-            . 'disposal|appliance moving|tariff fee|repair)\b/', $n)
-            || (bool)preg_match('/^install\b/', $n);
+        // Products such as "Installation Adhesive" or "Tile Repair
+        // Mortar" are goods: only wording that names the work counts.
+        return (bool)preg_match('/\b(labor|labour|demolition|disposal|appliance moving|tariff fee)\b/', $n)
+            || (bool)preg_match('/\b(installation|install|demo|repair)(\s+(fee|charge|service))?\s*(\([^)]*\))?$/', $n)
+            || (bool)preg_match('/^(installation|installing|install)\s*($|[-:(]|of\b)/', $n)
+            || (bool)preg_match('/^demo\s*($|[-:(]|of\b|and\b|existing\b|old\b)/', $n);
     }
     /** True once the v1.2.29 shipping-label column exists. */
     public static function hasShippingLabelSchema(): bool
@@ -2258,9 +2261,10 @@ class ZenxQuoteManager
             return ['', '', 'Photos are not available right now. Please send the request without a photo.'];
         }
         $guardDir = $root . 'images/zenx_quote_photos';
-        if (!file_exists($guardDir . '/.htaccess')) {
+        if (!file_exists($guardDir . '/.htaccess')
+            || strpos((string)@file_get_contents($guardDir . '/.htaccess'), 'php_admin_flag') !== false) {
             @file_put_contents($guardDir . '/.htaccess',
-                "php_admin_flag engine off\nRemoveHandler .php .phtml .php3 .php4 .php5 .phps .cgi .pl\n"
+                "RemoveHandler .php .phtml .php3 .php4 .php5 .phps .cgi .pl\n"
                 . "<FilesMatch \"\\.(php|phtml|phar|cgi|pl|asp|aspx|shtml)$\">\n  Require all denied\n</FilesMatch>\n");
         }
         if (!file_exists($guardDir . '/index.html')) @file_put_contents($guardDir . '/index.html', '');
@@ -3555,7 +3559,9 @@ class ZenxQuoteManager
         if (!self::enabled() && !$fromAdmin) return [null, 'Quote requests are not available online right now. Please contact us.'];
         $name = substr(trim((string)($data['name'] ?? '')), 0, 128);
         $email = substr(trim((string)($data['email'] ?? '')), 0, 255);
-        if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)
+            || preg_match('/[<>"\s\\\\]/', $email)
+            || (function_exists('zen_validate_email') && !zen_validate_email($email))) {
             return [null, 'Please enter your name and a valid email address.'];
         }
         if (!$fromAdmin && self::requireFullName() && !self::isFullName($name)) {
@@ -4099,24 +4105,26 @@ class ZenxQuoteManager
         return html_entity_decode(self::viewUrl($quote), ENT_QUOTES, 'UTF-8');
     }
 
-    private static function sendMail(string $to, string $name, string $subject, string $body, string $fromName = '', array $attachments = []): void
+    private static function sendMail(string $to, string $name, string $subject, string $body, string $fromName = '', array $attachments = []): bool
     {
-        if ($to === '' || !filter_var($to, FILTER_VALIDATE_EMAIL)) return;
+        if ($to === '' || !filter_var($to, FILTER_VALIDATE_EMAIL)) return false;
         $from = defined('EMAIL_FROM') ? (string)EMAIL_FROM
             : (defined('STORE_OWNER_EMAIL_ADDRESS') ? (string)STORE_OWNER_EMAIL_ADDRESS : '');
         $store = $fromName !== '' ? $fromName
             : (defined('STORE_NAME') ? (string)STORE_NAME : 'Store');
         if (function_exists('zen_mail')) {
             if ($attachments !== []) {
-                zen_mail($name !== '' ? $name : $to, $to, $subject, $body, $store, $from,
+                $sent = zen_mail($name !== '' ? $name : $to, $to, $subject, $body, $store, $from,
                     ['EMAIL_MESSAGE_HTML' => '<p>' . nl2br(htmlspecialchars($body, ENT_QUOTES, 'UTF-8')) . '</p>'],
                     'zenx_quote', $attachments, $store, $from);
             } else {
-                zen_mail($name !== '' ? $name : $to, $to, $subject, $body, $store, $from, [], 'zenx_quote');
+                $sent = zen_mail($name !== '' ? $name : $to, $to, $subject, $body, $store, $from, [], 'zenx_quote');
             }
+            return $sent === '' || $sent === null;
         } elseif (function_exists('mail')) {
-            @mail($to, $subject, $body, 'From: ' . $store . ' <' . $from . '>');
+            return (bool)@mail($to, $subject, $body, 'From: ' . $store . ' <' . $from . '>');
         }
+        return false;
     }
 
     /** Zelle pay-to from the checkout Zelle module, '' when not set up. */
@@ -4513,21 +4521,19 @@ class ZenxQuoteManager
         return [$subject, implode("\n", $lines), $attachments];
     }
 
-    public static function emailCustomer(array $quote, string $kind, string $note = '', bool $force = false): void
+    public static function emailCustomer(array $quote, string $kind, string $note = '', bool $force = false): bool
     {
-        if (!$force && self::cfg('EMAIL_CUSTOMER', 'true') !== 'true') return;
+        if (!$force && self::cfg('EMAIL_CUSTOMER', 'true') !== 'true') return false;
         if ($kind === 'sent') {
             [$subject, $body, $attachments] = self::sentQuoteEmail($quote);
-            self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
+            return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
                 $subject, $body, '', $attachments);
-            return;
         }
         if ($kind === 'reminder' || $kind === 'expired') {
             [$subject, $body] = self::reminderEmailText($quote, $kind);
             $fromName = trim(self::cfg('REMINDER_FROM_NAME', ''));
-            self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
+            return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
                 $subject, $body, $fromName);
-            return;
         }
         $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
         $subject = $store . ' quote ' . $quote['quote_number'] . ' — ' . self::statusLabel((string)$quote['status']);
@@ -4587,7 +4593,7 @@ class ZenxQuoteManager
                     'mime_type' => 'application/pdf'];
             }
         }
-        self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'], $subject, implode("\n", $lines), '', $attachments);
+        return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'], $subject, implode("\n", $lines), '', $attachments);
     }
     public static function emailAdmin(array $quote, string $kind, string $note = ''): void
     {
@@ -5185,12 +5191,7 @@ class ZenxQuoteManager
         $_SESSION['cart']->reset(true);
         $priceMap = [];
         foreach ($items as $it) {
-            $attrs = [];
-            $raw = trim((string)$it['attributes']);
-            if ($raw !== '' && $raw[0] === '{') {
-                $decoded = json_decode($raw, true);
-                if (is_array($decoded)) $attrs = $decoded;
-            }
+            $attrs = self::decodeAttributes($it['attributes']);
             $cartQty = (float)$it['qty'];
             $cartPrice = (float)$it['unit_price'];
             // Carton lines priced from a per-sq-ft catalog: the cart
@@ -5206,6 +5207,7 @@ class ZenxQuoteManager
         }
         $t = self::totals($quote, $items);
         $_SESSION['zenx_quote_checkout'] = [
+            'cart' => self::cartSnapshot(),
             'quote_id' => (int)$quote['quote_id'],
             'quote_number' => (string)$quote['quote_number'],
             'due_now' => $t['due_now'],
@@ -5226,14 +5228,59 @@ class ZenxQuoteManager
         // store has it installed; the customer can still switch at
         // checkout, and the quote adjustment follows the method
         // actually selected there (fee charged exactly once).
-        $payMap = ['credit_card' => 'authorizenet_accept', 'paypal' => 'paypalr',
-            'zelle' => 'zelle', 'check' => 'zenx_check', 'house_credit' => 'jns_house_credit'];
+        $payMap = [];
+        foreach (explode(',', (string)(defined('ZENX_QUOTE_PAYMENT_MODULES') ? ZENX_QUOTE_PAYMENT_MODULES : '')) as $pair) {
+            [$choice, $module] = array_pad(array_map('trim', explode(':', $pair, 2)), 2, '');
+            if ($choice !== '' && preg_match('/^\w+$/', $module)) $payMap[$choice] = $module;
+        }
         $payCode = $payMap[$t['payment_method']] ?? '';
         if ($payCode !== '' && defined('MODULE_PAYMENT_INSTALLED')
             && in_array($payCode . '.php', explode(';', (string)MODULE_PAYMENT_INSTALLED), true)) {
             $_SESSION['payment'] = $payCode;
         }
         return ['checkout', ''];
+    }
+
+    /** Product (with options) => quantity for what is in the cart now. */
+    public static function cartSnapshot(): array
+    {
+        $snapshot = [];
+        foreach ((array)($_SESSION['cart']->contents ?? []) as $uprid => $line) {
+            $snapshot[(string)$uprid] = round((float)($line['qty'] ?? 0), 4);
+        }
+        ksort($snapshot);
+        return $snapshot;
+    }
+
+    /**
+     * Why the accepted quote in this session can no longer be paid:
+     * '' when it still can. The quote is read again from the database,
+     * and the cart must still hold exactly what Accept put in it.
+     */
+    public static function checkoutProblem(): string
+    {
+        $session = $_SESSION['zenx_quote_checkout'] ?? [];
+        if (empty($session['quote_id'])) return '';
+        $quote = self::getQuote((int)$session['quote_id']);
+        if (!$quote || (int)$quote['orders_id'] > 0 || $quote['status'] !== 'accepted' || self::isExpired($quote)) {
+            return 'That quote can no longer be paid. Please open your quote link to see its status.';
+        }
+        $t = self::totals($quote, self::items((int)$quote['quote_id']));
+        foreach (['total', 'due_now', 'fee_due'] as $key) {
+            if (abs((float)($t[$key] ?? 0) - (float)($session[$key] ?? 0)) >= 0.005) {
+                return 'Your quote has changed. Please open your quote link and accept it again.';
+            }
+        }
+        if (!isset($session['cart']) || $session['cart'] !== self::cartSnapshot()) {
+            return 'Your cart changed, so the quoted price no longer applies. To pay your quote, open your quote link and accept it again.';
+        }
+        return '';
+    }
+
+    /** Drop the quote price and its shipping choice from this session. */
+    public static function clearCheckout(): void
+    {
+        unset($_SESSION['zenx_quote_checkout'], $_SESSION['shipping']);
     }
 
     /**
@@ -5314,6 +5361,7 @@ class ZenxQuoteManager
         $t = self::totals($quote, $items);
         $name = (string)$quote['customer_name'];
         $currency = defined('DEFAULT_CURRENCY') ? (string)DEFAULT_CURRENCY : 'USD';
+        $address = self::orderAddress($quote);
         $db->Execute("INSERT INTO " . TABLE_ORDERS
             . " (customers_id, customers_name, customers_company, customers_street_address, customers_city,"
             . " customers_postcode, customers_state, customers_country, customers_telephone, customers_email_address,"
@@ -5329,8 +5377,17 @@ class ZenxQuoteManager
             . zen_db_input($t['payment_method'] !== '' ? $t['payment_label'] . ' (quote ' . $quote['quote_number'] . ')' : 'Quote ' . $quote['quote_number']) . "','','"
             . zen_db_input(self::fulfillmentLabel($quote)
                 . (self::fulfillmentDetail($quote) !== '' ? ' — ' . self::fulfillmentDetail($quote) : '')) . "','','"
-            . zen_db_input($currency) . "',1," . ($t['fee_applies'] ? $t['total_with_fee'] : $t['total']) . "," . $t['tax'] . ",1,NOW(),NOW())");
+            . zen_db_input($currency) . "',1," . ($t['fee_applies'] ? $t['total_with_fee'] : $t['total']) . "," . $t['tax'] . "," . self::newOrderStatus() . ",NOW(),NOW())");
         $orderId = (int)$db->Insert_ID();
+        $set = [];
+        foreach (['customers', 'delivery', 'billing'] as $who) {
+            foreach (['street_address' => 'street', 'city' => 'city', 'state' => 'state',
+                'postcode' => 'zip', 'country' => 'country'] as $column => $key) {
+                $set[] = $who . '_' . $column . " = '" . zen_db_input($address[$key]) . "'";
+            }
+            $set[] = $who . '_address_format_id = ' . (int)$address['format'];
+        }
+        $db->Execute("UPDATE " . TABLE_ORDERS . " SET " . implode(', ', $set) . " WHERE orders_id = " . $orderId);
         foreach ($items as $it) {
             // Order/stock units mirror normal checkout (v1.2.20):
             // carton lines priced per sq ft order as total coverage
@@ -5356,6 +5413,7 @@ class ZenxQuoteManager
                     ? $t['tax_rate'] : 0)
                 . "," . $orderQty . ",'"
                 . (int)$it['products_id'] . "')");
+            self::addOrderAttributes($orderId, (int)$db->Insert_ID(), $it);
             // Stock deduction, same rule as core checkout: only when
             // STOCK_LIMITED is on; sold-out handling mirrors core.
             if ((int)$it['products_id'] > 0
@@ -5401,7 +5459,7 @@ class ZenxQuoteManager
             . ($t['balance'] > 0 ? ', ' . lcfirst($t['balance_label']) . ' ' . self::money($t['balance']) : '') . '.';
         $db->Execute("INSERT INTO " . TABLE_ORDERS_STATUS_HISTORY
             . " (orders_id, orders_status_id, date_added, customer_notified, comments) VALUES ("
-            . $orderId . ",1,NOW(),0,'" . zen_db_input($comment) . "')");
+            . $orderId . "," . self::newOrderStatus() . ",NOW(),0,'" . zen_db_input($comment) . "')");
         $db->Execute("UPDATE " . self::quotesTable() . " SET orders_id = " . $orderId
             . " WHERE quote_id = " . (int)$quote['quote_id']);
         $fresh = self::getQuote((int)$quote['quote_id']);
@@ -5411,6 +5469,76 @@ class ZenxQuoteManager
         self::emailAdmin(self::getQuote((int)$quote['quote_id']), 'converted');
         return [$orderId, ''];
     }
+    /** Delivery address from the request, else the account's default. */
+    private static function orderAddress(array $quote): array
+    {
+        $answers = self::questionnaireAnswers($quote);
+        if (is_array($answers['answers'] ?? null)) $answers = array_merge($answers, $answers['answers']);
+        $address = self::deliveryAddressFromAnswers($answers);
+        if ($address['street'] === '' && (int)$quote['customers_id'] > 0) {
+            $address = self::customerPrefill((int)$quote['customers_id']);
+        }
+        $country = defined('STORE_COUNTRY') ? (int)STORE_COUNTRY : 223;
+        $r = self::q("SELECT countries_name, address_format_id FROM " . TABLE_COUNTRIES
+            . " WHERE countries_id = " . $country . " LIMIT 1");
+        return [
+            'street' => (string)($address['street'] ?? ''),
+            'city' => (string)($address['city'] ?? ''),
+            'state' => (string)($address['state'] ?? ''),
+            'zip' => (string)($address['zip'] ?? ''),
+            'country' => $r->EOF ? '' : (string)$r->fields['countries_name'],
+            'format' => $r->EOF ? 1 : (int)$r->fields['address_format_id'],
+        ];
+    }
+
+    /**
+     * Stored product options as option id => value id. The admin form
+     * sanitizer saves the JSON with &quot; entities, so decode first.
+     */
+    public static function decodeAttributes($raw): array
+    {
+        $text = trim((string)$raw);
+        for ($i = 0; $i < 3 && strpos($text, '&') !== false; $i++) {
+            $text = html_entity_decode($text, ENT_QUOTES, 'UTF-8');
+        }
+        $decoded = json_decode($text, true);
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /** Copy a quoted line's chosen product options onto the order. */
+    private static function addOrderAttributes(int $orderId, int $orderProductId, array $item): void
+    {
+        global $db;
+        $chosen = self::decodeAttributes($item['attributes'] ?? '');
+        foreach ($chosen as $option => $value) {
+            $r = self::q("SELECT po.products_options_name, pov.products_options_values_name"
+                . " FROM " . TABLE_PRODUCTS_OPTIONS . " po, " . TABLE_PRODUCTS_OPTIONS_VALUES . " pov"
+                . " WHERE po.products_options_id = " . (int)$option
+                . " AND pov.products_options_values_id = " . (int)$value
+                . " AND pov.language_id = po.language_id"
+                . " AND po.language_id = " . (int)($_SESSION['languages_id'] ?? 1) . " LIMIT 1");
+            if ($r->EOF) continue;
+            $db->Execute("INSERT INTO " . TABLE_ORDERS_PRODUCTS_ATTRIBUTES
+                . " (orders_id, orders_products_id, products_options, products_options_values,"
+                . " options_values_price, price_prefix, products_options_id, products_options_values_id, products_prid)"
+                . " VALUES (" . $orderId . "," . $orderProductId . ",'"
+                . zen_db_input((string)$r->fields['products_options_name']) . "','"
+                . zen_db_input((string)$r->fields['products_options_values_name']) . "',0,'+',"
+                . (int)$option . "," . (int)$value . ",'" . (int)$item['products_id'] . "')");
+        }
+    }
+
+    private static function newOrderStatus(): int
+    {
+        return defined('DEFAULT_ORDERS_STATUS_ID') ? max(1, (int)DEFAULT_ORDERS_STATUS_ID) : 1;
+    }
+
+    private static function orderStatus(int $orderId): int
+    {
+        $r = self::q("SELECT orders_status FROM " . TABLE_ORDERS . " WHERE orders_id = " . $orderId . " LIMIT 1");
+        return $r->EOF ? self::newOrderStatus() : (int)$r->fields['orders_status'];
+    }
+
     /** After normal checkout creates an order for an accepted quote. */
     public static function linkCheckoutOrder(int $orderId): void
     {
@@ -5423,7 +5551,7 @@ class ZenxQuoteManager
             . " WHERE quote_id = " . $quoteId);
         $db->Execute("INSERT INTO " . TABLE_ORDERS_STATUS_HISTORY
             . " (orders_id, orders_status_id, date_added, customer_notified, comments) VALUES ("
-            . $orderId . ",1,NOW(),0,'Paid through checkout from quote "
+            . $orderId . "," . self::orderStatus($orderId) . ",NOW(),0,'Paid through checkout from quote "
             . zen_db_input((string)$quote['quote_number']) . " (amount due "
             . zen_db_input(self::money((float)$_SESSION['zenx_quote_checkout']['due_now']
                 + (!empty($_SESSION['zenx_quote_checkout']['fee_charged']) ? (float)($_SESSION['zenx_quote_checkout']['fee_due'] ?? 0) : 0)))

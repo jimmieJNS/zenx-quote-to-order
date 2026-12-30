@@ -5,7 +5,7 @@ if (!defined('IS_ADMIN_FLAG')) {
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
 /**
- * zenX Quote-to-Order & Pay Link installer (v1.2.29).
+ * zenX Quote-to-Order & Pay Link installer (v1.2.31).
  * Creates quote tables, Configuration > zenX Quote-to-Order settings,
  * the Customers > zenX Quotes admin page, and enables the quote
  * order-total adjustment and session-guarded quote shipping
@@ -335,6 +335,24 @@ class ScriptedInstaller extends ScriptedInstallBase
             . zen_db_input((string)json_encode($clean)) . "', NOW())");
     }
 
+    /** On upgrade only: keep the check and house credit modules that were
+     *  built into earlier versions. New installs use the core modules. */
+    private function zenxSeedPaymentModules(): void
+    {
+        $groupId = $this->zenxAddConfigurationGroup([
+            'configuration_group_title' => 'zenX Quote-to-Order',
+            'configuration_group_description' => 'Request-a-quote, quote inbox, pay link and conversion settings',
+            'visible' => 1,
+        ]);
+        $this->zenxAddConfigurationKey('ZENX_QUOTE_PAYMENT_MODULES', [
+            'configuration_title' => 'Checkout Module For Each Payment Choice',
+            'configuration_value' => 'credit_card:authorizenet_accept,paypal:paypalr,zelle:zelle,check:zenx_check,house_credit:jns_house_credit',
+            'configuration_description' => 'Which checkout payment module to preselect for each payment choice, as key:module pairs separated by commas (the module is its file name without .php). A choice with no pair, or a module that is not installed, preselects nothing.',
+            'configuration_group_id' => $groupId,
+            'sort_order' => 500,
+        ]);
+    }
+
     private function installSettings(): void
     {
         $groupId = $this->zenxAddConfigurationGroup([
@@ -427,6 +445,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             'ZENX_QUOTE_REMINDER_FROM_NAME' => ['Reminder From Name', '', 'Name reminders are signed with. Blank = store name.', null],
             'ZENX_QUOTE_REMINDER_LAST_RUN' => ['Reminder Last Run (internal)', '', 'Internal: date the daily reminder check last ran. Do not edit.', null],
             'ZENX_QUOTE_REMINDER_DIGEST_LAST' => ['Digest Last Sent (internal)', '', 'Internal: date the follow-up digest last sent. Do not edit.', null],
+            'ZENX_QUOTE_PAYMENT_MODULES' => ['Checkout Module For Each Payment Choice', 'credit_card:authorizenet_accept,paypal:paypalr,zelle:zelle,check:moneyorder', 'Which checkout payment module to preselect for each payment choice, as key:module pairs separated by commas (the module is its file name without .php). A choice with no pair, or a module that is not installed, preselects nothing.', null],
             'ZENX_QUOTE_TERMS' => ['Quote Terms', '', 'Terms shown on the quote page, PDF and quote email (optional).', null],
             'ZENX_QUOTE_EMAIL_CUSTOMER' => ['Email Customer on Updates', 'true', 'Email the customer when a quote is received, sent, reminded and converted.', $bool],
             'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => ['Attach Payment Forms to Quote Email', 'true', 'Attach the quote-specific Check Authorization and Credit Card Authorization forms to the sent quote email, and spell out the three payment choices before the pay link: check (no service fee, form attached), Zelle (no service fee), then card/PayPal online including the service fee. Turn off to send the pay link without the forms (staff can still send a form from quote detail).', $bool],
@@ -533,8 +552,11 @@ class ScriptedInstaller extends ScriptedInstallBase
             . " WHERE configuration_key = 'MODULE_ORDER_TOTAL_INSTALLED' LIMIT 1");
         if (!$r->EOF) {
             $installed = array_filter(array_map('trim', explode(';', (string)$r->fields['configuration_value'])));
-            if (!in_array('ot_zenx_quote.php', $installed, true)) {
-                $installed[] = 'ot_zenx_quote.php';
+            $without = array_values(array_diff($installed, ['ot_zenx_quote.php']));
+            $at = array_search('ot_total.php', $without, true);
+            array_splice($without, $at === false ? count($without) : $at, 0, ['ot_zenx_quote.php']);
+            if ($without !== array_values($installed)) {
+                $installed = $without;
                 $db->Execute("UPDATE " . $configTable . " SET configuration_value = '"
                     . zen_db_input(implode(';', $installed)) . "', last_modified = NOW()"
                     . " WHERE configuration_key = 'MODULE_ORDER_TOTAL_INSTALLED'");
@@ -620,10 +642,21 @@ class ScriptedInstaller extends ScriptedInstallBase
     {
         $this->createTables();
         $this->seedFormDefinition(true);
+        // Stores that already ran an earlier version keep the payment modules
+        // that used to be built in.
+        $this->zenxSeedPaymentModules();
         $this->installSettings();
         $this->registerAdminPage();
         $this->installOrderTotalModule();
         $this->installShippingModule();
+        // Replace the photo folder rule that made Apache refuse photos.
+        $guard = (defined('DIR_FS_CATALOG') ? DIR_FS_CATALOG : '') . 'images/zenx_quote_photos/.htaccess';
+        if (is_file($guard) && is_writable($guard)) {
+            $rules = (string)file_get_contents($guard);
+            if (strpos($rules, 'php_admin_flag') !== false) {
+                file_put_contents($guard, preg_replace('/^php_admin_flag.*\R/m', '', $rules));
+            }
+        }
         parent::executeUpgrade($oldVersion);
     }
     protected function executeUninstall()

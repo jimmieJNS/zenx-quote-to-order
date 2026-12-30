@@ -275,6 +275,7 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
       <?php if ($t['fee_percent'] > 0 && $t['payment_method'] === '') { ?>
       <p><strong>You have not chosen a payment method yet — that is fine.</strong> Choose one below and the amount due now will update before you accept. Nothing is charged until you finish checkout.</p>
       <?php } ?>
+      <p><strong>Anything already in your cart is removed</strong> and replaced by the items on this quote.</p>
       <p>Accepting loads these items at the quoted prices and takes you to checkout to pay
       <strong id="zqDueNowText"><?php echo $t['fee_percent'] > 0 && $t['payment_method'] === '' ? 'the amount for the payment method you choose' : $e(ZenxQuoteManager::money($t['due_now_payable'])); ?></strong><?php echo $t['balance'] > 0 ? ' now (' . $e(lcfirst($t['terms_label'])) . '), with ' . $e(ZenxQuoteManager::money($t['balance'])) . ' ' . $e(lcfirst($t['balance_label'])) : ' (paid in full)'; ?>.</p>
       <?php echo zen_draw_form('zenx_quote_accept', ZenxQuoteManager::viewUrl($q)); ?>
@@ -317,12 +318,14 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
         <p><textarea name="question" rows="3" cols="60" required></textarea></p>
         <button type="submit" class="zenx-quote-btn zenx-quote-btn-secondary">Send question</button>
       </form>
+      <?php if ($q['status'] !== 'accepted') { ?>
       <h3>Decline</h3>
       <?php echo zen_draw_form('zenx_quote_decline', ZenxQuoteManager::viewUrl($q)); ?>
         <?php echo zen_draw_hidden_field('action', 'decline'); ?>
         <p><input type="text" name="decline_reason" size="50" placeholder="Reason (optional)"></p>
         <button type="submit" class="zenx-quote-btn zenx-quote-btn-danger">Decline quote</button>
       </form>
+      <?php } ?>
     </div>
   <?php } elseif ($q['status'] === 'converted') { ?>
     <div class="zenx-quote-box"><p>This quote is now order <strong>#<?php echo (int)$q['orders_id']; ?></strong>. Thank you!</p></div>

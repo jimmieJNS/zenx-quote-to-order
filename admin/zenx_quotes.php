@@ -13,6 +13,15 @@ require_once __DIR__ . '/includes/classes/ZenxQuoteManager.php';
 require_once __DIR__ . '/includes/classes/ZenxQuoteRater.php';
 
 function zq_e($v) { return ZenxQuoteManager::e($v); }
+/** The admin message box prints HTML, so every message is escaped. */
+function zq_message($text, $type = 'success') {
+    global $messageStack;
+    $messageStack->add_session(htmlspecialchars((string)$text, ENT_QUOTES, 'UTF-8', false), $type);
+}
+/** Text inside a JavaScript string inside an HTML attribute. */
+function zq_js($v) {
+    return htmlspecialchars(substr(json_encode((string)$v, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP), 1, -1), ENT_QUOTES, 'UTF-8');
+}
 function zq_url($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8', false); }
 
 /**
@@ -372,7 +381,7 @@ function zq_items_from_post($quoteId)
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (empty($_POST['securityToken']) || !isset($_SESSION['securityToken'])
         || !is_string($_POST['securityToken']) || $_POST['securityToken'] !== $_SESSION['securityToken']) {
-        $messageStack->add_session('Security token mismatch', 'error');
+        zq_message('Security token mismatch', 'error');
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES));
     }
     // ---- Admin line-item autocomplete (JSON, staff only) ----
@@ -584,9 +593,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
         if ($error !== '') {
-            $messageStack->add_session($error, 'error');
+            zq_message($error, 'error');
         } elseif ($notice !== '') {
-            $messageStack->add_session($notice, 'success');
+            zq_message($notice, 'success');
         }
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=form'));
     }
@@ -637,7 +646,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 . zen_db_input(trim($_POST[$key])) . "', last_modified = NOW()"
                 . " WHERE configuration_key = '" . $key . "'");
         }
-        $messageStack->add_session('zenX Quote settings saved', 'success');
+        zq_message('zenX Quote settings saved', 'success');
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=settings'));
     }
     if ($action === 'create') {
@@ -679,7 +688,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $zqNewAddrError = ZenxQuoteRater::addressError(
                 $zqNewDestCity, $zqNewDestState, $zqNewDestZip, 'Destination');
             if ($zqNewAddrError !== '') {
-                $messageStack->add_session($zqNewAddrError . ' Quote not created.', 'error');
+                zq_message($zqNewAddrError . ' Quote not created.', 'error');
                 zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=new'));
             }
         }
@@ -699,7 +708,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'tax_override' => !empty($_POST['tax_override']),
         ], $lines, true);
         if (!$quote) {
-            $messageStack->add_session($err, 'error');
+            zq_message($err, 'error');
             zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=new'));
         }
         if (zq_has_fulfillment_columns()) {
@@ -712,12 +721,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 . " WHERE quote_id = " . (int)$quote['quote_id']);
             ZenxQuoteManager::refreshTotals((int)$quote['quote_id']);
         }
-        $messageStack->add_session('Quote ' . $quote['quote_number'] . ' created as draft', 'success');
+        zq_message('Quote ' . $quote['quote_number'] . ' created as draft', 'success');
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . (int)$quote['quote_id']));
     }
     if ($action === 'reminders') {
         $result = ZenxQuoteManager::runReminders(true, $adminId);
-        $messageStack->add_session('Reminder check ran (mode: '
+        zq_message('Reminder check ran (mode: '
             . ZenxQuoteManager::reminderModeLabel($result['mode']) . '): '
             . $result['reminders_sent'] . ' reminder(s), '
             . $result['expired_notices_sent'] . ' expired notice(s), '
@@ -729,7 +738,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
     if ($action === 'reminder_now') {
         [$sent, $msg] = ZenxQuoteManager::sendManualReminder($quoteId, $adminId);
-        $messageStack->add_session($msg, $sent ? 'success' : 'error');
+        zq_message($msg, $sent ? 'success' : 'error');
         if (($_POST['return'] ?? '') === 'list') {
             zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'status=followup'));
         }
@@ -739,29 +748,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $zqKind = (($_POST['kind'] ?? '') === 'credit_card') ? 'credit_card' : 'check';
         [$zqSent, $zqMsg] = ZenxQuoteManager::sendPaymentForm($quoteId, $zqKind,
             trim((string)($_POST['payment_form_note'] ?? '')), $adminId);
-        $messageStack->add_session($zqMsg, $zqSent ? 'success' : 'error');
+        zq_message($zqMsg, $zqSent ? 'success' : 'error');
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . $quoteId));
     }
     if ($action === 'send_preview') {
         $zqQuote = ZenxQuoteManager::getQuote($quoteId);
         if (!$zqQuote) {
-            $messageStack->add_session('Quote not found', 'error');
+            zq_message('Quote not found', 'error');
         } elseif (ZenxQuoteManager::items($quoteId) === []) {
-            $messageStack->add_session('Add at least one line before sending', 'error');
+            zq_message('Add at least one line before sending', 'error');
         } elseif (!filter_var(trim((string)$zqQuote['customer_email']), FILTER_VALIDATE_EMAIL)) {
-            $messageStack->add_session('This quote has no valid customer email address.', 'error');
+            zq_message('This quote has no valid customer email address.', 'error');
         } else {
             ZenxQuoteManager::resetReminderCycle($quoteId);
             ZenxQuoteManager::setStatus($quoteId, 'sent', 'Quote sent to customer.', $adminId, false);
-            ZenxQuoteManager::emailCustomer(ZenxQuoteManager::getQuote($quoteId), 'sent');
-            $messageStack->add_session('Quote ' . $zqQuote['quote_number']
-                . ' emailed to ' . $zqQuote['customer_email'], 'success');
+            $zqSent = ZenxQuoteManager::emailCustomer(ZenxQuoteManager::getQuote($quoteId), 'sent');
+            zq_message($zqSent ? 'Quote ' . $zqQuote['quote_number'] . ' emailed to ' . $zqQuote['customer_email']
+                : 'Quote ' . $zqQuote['quote_number'] . ' is marked sent, but NO EMAIL went out. Check Customers Emails and Email Options, then send it again or give the customer the link.',
+                $zqSent ? 'success' : 'error');
         }
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . $quoteId));
     }
     if ($action === 'add_transitions') {
         [$zqAdded, $zqUnresolved] = ZenxQuoteManager::addMatchedTransitions($quoteId, $adminId);
-        $messageStack->add_session($zqAdded !== []
+        zq_message($zqAdded !== []
             ? 'Moldings added to items: ' . implode('; ', $zqAdded)
                 . ($zqUnresolved !== [] ? ' — still needs a hand pick: ' . implode(', ', $zqUnresolved) : '')
             : ($zqUnresolved !== []
@@ -776,63 +786,65 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             (string)($_POST['barrier_subfloor'] ?? ''),
             (string)($_POST['barrier_install_state'] ?? ''),
             !empty($_POST['barrier_ack']), 'admin', $adminId);
-        $messageStack->add_session($zqBarrierErr !== '' ? $zqBarrierErr : $zqBarrierNotice,
+        zq_message($zqBarrierErr !== '' ? $zqBarrierErr : $zqBarrierNotice,
             $zqBarrierErr !== '' ? 'error' : 'success');
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . $quoteId));
     }
     $quote = $quoteId > 0 ? ZenxQuoteManager::getQuote($quoteId) : null;
     if (!$quote) {
-        $messageStack->add_session('Quote not found', 'error');
+        zq_message('Quote not found', 'error');
         zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES));
     }
     if ($action === 'save' || $action === 'send' || $action === 'revise' || $action === 'preview') {
         if ($action === 'revise') {
             $v = ZenxQuoteManager::snapshotVersion($quoteId, $adminId);
-            if ($v > 0) $messageStack->add_session('Previous quote saved as version ' . $v, 'success');
+            if ($v > 0) zq_message('Previous quote saved as version ' . $v, 'success');
         }
         $err = zq_save_quote($quoteId, $adminId, $action === 'revise');
         if ($err !== '') {
-            $messageStack->add_session($err, 'error');
+            zq_message($err, 'error');
         } elseif ($action === 'preview') {
             if (ZenxQuoteManager::items($quoteId) === []) {
-                $messageStack->add_session('Add at least one line before previewing the email', 'error');
+                zq_message('Add at least one line before previewing the email', 'error');
             } else {
-                $messageStack->add_session('Quote saved — this is the exact email the customer will get. Nothing has been sent yet.', 'success');
+                zq_message('Quote saved — this is the exact email the customer will get. Nothing has been sent yet.', 'success');
                 zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=email_preview&quote_id=' . $quoteId));
             }
         } elseif ($action === 'send' || $action === 'revise') {
             $fresh = ZenxQuoteManager::getQuote($quoteId);
             if (ZenxQuoteManager::items($quoteId) === []) {
-                $messageStack->add_session('Add at least one line before sending', 'error');
+                zq_message('Add at least one line before sending', 'error');
             } else {
                 // Re-sending/revising re-arms the automatic reminder
                 // schedule for the new sending (manual log kept).
                 ZenxQuoteManager::resetReminderCycle($quoteId);
                 ZenxQuoteManager::setStatus($quoteId, 'sent',
                     $action === 'revise' ? 'Revised quote sent to customer.' : 'Quote sent to customer.', $adminId, false);
-                ZenxQuoteManager::emailCustomer(ZenxQuoteManager::getQuote($quoteId), 'sent');
-                $messageStack->add_session('Quote ' . $fresh['quote_number'] . ' emailed to ' . $fresh['customer_email'], 'success');
+                $zqSent = ZenxQuoteManager::emailCustomer(ZenxQuoteManager::getQuote($quoteId), 'sent');
+                zq_message($zqSent ? 'Quote ' . $fresh['quote_number'] . ' emailed to ' . $fresh['customer_email']
+                    : 'Quote ' . $fresh['quote_number'] . ' is marked sent, but NO EMAIL went out. Check Customers Emails and Email Options, then send it again or give the customer the link.',
+                    $zqSent ? 'success' : 'error');
             }
         } else {
             ZenxQuoteManager::addHistory($quoteId, (string)$quote['status'], 'Quote edited in admin.', $adminId);
-            $messageStack->add_session('Quote saved', 'success');
+            zq_message('Quote saved', 'success');
         }
     } elseif ($action === 'status') {
         $status = (string)($_POST['status'] ?? '');
         $comment = trim((string)($_POST['comment'] ?? ''));
         ZenxQuoteManager::setStatus($quoteId, $status, $comment, $adminId, !empty($_POST['notify']));
-        $messageStack->add_session('Quote updated to ' . ZenxQuoteManager::statusLabel($status), 'success');
+        zq_message('Quote updated to ' . ZenxQuoteManager::statusLabel($status), 'success');
     } elseif ($action === 'duplicate') {
         $new = ZenxQuoteManager::duplicateQuote($quoteId, $adminId);
         if ($new) {
-            $messageStack->add_session('Duplicated as ' . $new['quote_number'], 'success');
+            zq_message('Duplicated as ' . $new['quote_number'], 'success');
             zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . (int)$new['quote_id']));
         }
-        $messageStack->add_session('Duplicate failed', 'error');
+        zq_message('Duplicate failed', 'error');
     } elseif ($action === 'convert') {
         [$orderId, $err] = ZenxQuoteManager::convertToOrder($quote, $adminId);
-        if ($err !== '') $messageStack->add_session($err, 'error');
-        else $messageStack->add_session('Converted to order #' . $orderId . ' at the quoted prices', 'success');
+        if ($err !== '') zq_message($err, 'error');
+        else zq_message('Converted to order #' . $orderId . ' at the quoted prices', 'success');
     }
     zen_redirect(zen_href_link(FILENAME_ZENX_QUOTES, 'action=detail&quote_id=' . $quoteId));
 }
@@ -2357,7 +2369,7 @@ $zqWeightParts = ZenxQuoteManager::lineWeightParts($it,
 <?php if (($it['unit_basis'] ?? 'each') === 'carton') { ?><small>per carton</small><?php } ?></td>
 <td class="zq-line-amount"><?php echo $it['products_name'] !== '' ? zq_e(ZenxQuoteManager::money((float)$it['qty'] * (float)$it['unit_price'])) : ''; ?></td>
 <td class="zq-taxable-cell"><input type="checkbox" name="line_taxable[<?php echo $rowIdx; ?>]" value="1"<?php echo ZenxQuoteManager::itemTaxable($it) ? ' checked' : ''; ?> aria-label="Taxable line"></td>
-<td><input type="text" name="line_note[]" class="form-control" value="<?php echo zq_e($it['note'] ?? ''); ?>"></td>
+<td><input type="text" name="line_note[]" class="form-control" value="<?php echo zq_e($it['note'] ?? ''); ?>"><?php if (trim((string)($it["note"] ?? "")) !== "" && ZenxQuoteManager::customerLineNote($it) === "") { ?><small class="text-danger">Hidden from the customer (reads as a staff note)</small><?php } ?></td>
 </tr>
 <?php } ?>
 </tbody></table>
@@ -2581,7 +2593,7 @@ echo zen_draw_form('zq_reminder_now', FILENAME_ZENX_QUOTES, 'action=reminder_now
 echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']);
 echo zen_draw_hidden_field('quote_id', (int)$q['quote_id']); ?>
 <p><button type="submit" class="btn btn-primary"
- onclick="return confirm('Email a reminder for quote <?php echo zq_e($q['quote_number']); ?> to <?php echo zq_e($q['customer_email']); ?> now?')">Send reminder now</button></p>
+ onclick="return confirm('Email a reminder for quote <?php echo zq_js($q['quote_number']); ?> to <?php echo zq_js($q['customer_email']); ?> now?')">Send reminder now</button></p>
 </form>
 <?php } else { ?>
 <p><small>Available once the quote is sent (sent / viewed / expired quotes).</small></p>
@@ -3196,7 +3208,7 @@ echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']);
 echo zen_draw_hidden_field('quote_id', (int)$row['quote_id']);
 echo zen_draw_hidden_field('return', 'list'); ?>
 <button type="submit" class="btn btn-default btn-sm"
- onclick="return confirm('Email a reminder for quote <?php echo zq_e($row['quote_number']); ?> to <?php echo zq_e($row['customer_email']); ?> now?')">Send reminder now</button>
+ onclick="return confirm('Email a reminder for quote <?php echo zq_js($row['quote_number']); ?> to <?php echo zq_js($row['customer_email']); ?> now?')">Send reminder now</button>
 </form>
 <?php } ?></td></tr>
 <?php } ?>

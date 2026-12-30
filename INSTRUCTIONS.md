@@ -632,6 +632,28 @@ hide the question entirely. Saved forms add the built-in question in
 the Form builder (Ask: product add-ons seeds unsaved forms and the
 Flooring preset). Installer adds three settings; no database change.
 
+## v1.2.31 (2026-12-30)
+
+- New setting **Checkout Module For Each Payment Choice** replaces the
+  built-in list. Upgrades keep the previous modules.
+
+## v1.2.30 (2026-12-30)
+
+- An accepted quote price applies only to the cart that Accept loaded,
+  and only while the quote is still accepted, unpaid, unexpired and
+  unchanged. Otherwise the price is removed and the customer is told why.
+- Security: text typed by guests is escaped everywhere it shows in admin.
+- The quote adjustment runs before the Total line.
+- Uploaded photos display on Apache servers.
+- Coupons and gift certificates are not used up on a quote checkout.
+- Orders converted without checkout keep the delivery address, chosen
+  options and your default order status.
+- Customer messages are shown as typed. Only lines marked "Internal:"
+  or "Staff:" (or saying do not send) are withheld, plus cost and margin
+  remarks in line notes. Admin marks a hidden note.
+- Products such as installation adhesive count toward weight and boxes.
+- Admin warns when a quote email was not sent.
+
 ## v1.2.29 (2026-12-30)
 
 - **Itemized quote email + PDF attachment.** Save & send, Revise &
