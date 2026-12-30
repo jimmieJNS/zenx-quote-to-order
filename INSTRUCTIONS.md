@@ -632,6 +632,32 @@ hide the question entirely. Saved forms add the built-in question in
 the Form builder (Ask: product add-ons seeds unsaved forms and the
 Flooring preset). Installer adds three settings; no database change.
 
+## v1.2.29 (2026-12-30)
+
+- **Itemized quote email + PDF attachment.** Save & send, Revise &
+  resend and Preview email share one builder. The email lists every
+  line (item, model, quantity, unit price, amount) with subtotal,
+  discount, shipping/drop fee under its own label, tax with its
+  basis, total, deposit and balance, then the payment choices and
+  pay link. The clean multi-page itemized quote PDF is attached
+  like an order invoice, in addition to the Check / Credit Card
+  Authorization forms when those are enabled. Preview lists every
+  attachment before sending. New **Itemized Quote Email** and
+  **Attach Itemized Quote PDF** settings, both default on.
+- **Customer copy cleanup.** Stored HTML entities (e.g. `&quot;`)
+  print as the character meant; staff working notes typed in a line
+  note are withheld from the email, PDF and customer page (the
+  field is relabeled **Customer note** — staff-only notes belong in
+  Internal notes); square-foot lines no longer read as cartons;
+  installation square feet no longer double-count in quantity
+  totals.
+- **Shipping / fee label** on each quote (blank = automatic from
+  the fulfillment type), so a drop fee or cabinet shipping charge
+  is named correctly instead of plain Shipping.
+
+Installer adds two settings and the `shipping_label` column.
+Existing quotes and totals are unchanged.
+
 ## v1.2.28 (2026-12-29)
 
 - Odd input (lists where one value is expected) on the quote page no longer raises PHP warnings.

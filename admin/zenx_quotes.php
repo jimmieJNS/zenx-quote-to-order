@@ -190,6 +190,8 @@ function zq_save_quote($quoteId, $adminId, $allowAutoTax = false)
         . ", fulfillment = '" . ZenxQuoteManager::normalizeFulfillment($_POST['fulfillment'] ?? 'either') . "'"
         . zq_fulfillment_detail_sql($quote)
         . ", shipping_amount = " . round(max(0.0, (float)($_POST['shipping_amount'] ?? 0)), 2)
+        . (ZenxQuoteManager::hasShippingLabelSchema()
+            ? ", shipping_label = '" . zen_db_input(substr(trim((string)($_POST['shipping_label'] ?? '')), 0, 128)) . "'" : '')
         . ", tax_amount = " . $taxAmount
         . (ZenxQuoteManager::hasTaxSchema()
             ? ", tax_exempt = " . $taxExempt . ", tax_override = " . $taxOverride : '')
@@ -619,7 +621,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'ZENX_QUOTE_REMINDER_MODE', 'ZENX_QUOTE_REMINDER_DAYS',
             'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE', 'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS',
             'ZENX_QUOTE_REMINDER_DIGEST', 'ZENX_QUOTE_REMINDER_DIGEST_EMAIL',
-            'ZENX_QUOTE_REMINDER_FROM_NAME', 'ZENX_QUOTE_TERMS', 'ZENX_QUOTE_EMAIL_CUSTOMER', 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS',
+            'ZENX_QUOTE_REMINDER_FROM_NAME', 'ZENX_QUOTE_TERMS', 'ZENX_QUOTE_EMAIL_CUSTOMER', 'ZENX_QUOTE_ITEMIZED_EMAIL', 'ZENX_QUOTE_ATTACH_QUOTE_PDF', 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS',
             'ZENX_QUOTE_EMAIL_ADMIN', 'ZENX_QUOTE_ADMIN_EMAIL', 'ZENX_QUOTE_AREA_ENABLED',
             'ZENX_QUOTE_AREA_CATEGORIES', 'ZENX_QUOTE_AREA_WASTE_PERCENT', 'ZENX_QUOTE_AREA_PRICE_BASIS',
             'ZENX_QUOTE_FULFILLMENT_TYPES', 'ZENX_QUOTE_RATING_ENABLED',
@@ -1420,6 +1422,8 @@ $fields = [
  'ZENX_QUOTE_REMINDER_FROM_NAME' => ['Reminder from / sign-off name (blank = store name)', 'text'],
  'ZENX_QUOTE_TERMS' => ['Quote terms (optional)', 'area'],
  'ZENX_QUOTE_EMAIL_CUSTOMER' => ['Email customer on updates', 'bool'],
+ 'ZENX_QUOTE_ITEMIZED_EMAIL' => ['Itemized quote email (every line, like an order invoice)', 'bool'],
+ 'ZENX_QUOTE_ATTACH_QUOTE_PDF' => ['Attach itemized quote PDF to quote email', 'bool'],
  'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => ['Attach check + credit card forms to quote email (three payment choices before the pay link)', 'bool'],
  'ZENX_QUOTE_EMAIL_ADMIN' => ['Email admin on quote activity', 'bool'],
  'ZENX_QUOTE_ADMIN_EMAIL' => ['Admin notification email (blank = store owner)', 'text'],
@@ -1517,7 +1521,9 @@ $zqDefaults = [
  'ZENX_QUOTE_REMINDER_FROM_NAME' => 'blank (store name)',
  'ZENX_QUOTE_TERMS' => 'blank (no terms shown)',
  'ZENX_QUOTE_EMAIL_CUSTOMER' => 'Yes',
-      'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => 'Yes',
+ 'ZENX_QUOTE_ITEMIZED_EMAIL' => 'Yes',
+ 'ZENX_QUOTE_ATTACH_QUOTE_PDF' => 'Yes',
+ 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => 'Yes',
  'ZENX_QUOTE_EMAIL_ADMIN' => 'Yes',
  'ZENX_QUOTE_ADMIN_EMAIL' => 'blank (store owner email)',
  'ZENX_QUOTE_AREA_ENABLED' => 'No',
@@ -1623,6 +1629,7 @@ $zqSections = [
       'ZENX_QUOTE_MATERIALS_ONLY_FULL_PAY',
       'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT', 'ZENX_QUOTE_PAYMENT_FEE_PERCENT',
       'ZENX_QUOTE_PAYMENT_METHODS', 'ZENX_QUOTE_PAYMENT_FEE_METHODS',
+      'ZENX_QUOTE_ITEMIZED_EMAIL', 'ZENX_QUOTE_ATTACH_QUOTE_PDF',
       'ZENX_QUOTE_ATTACH_PAYMENT_FORMS', 'ZENX_QUOTE_TERMS'],
   'advanced' => []],
  ['id' => 'reminders', 'title' => '5. Reminders', 'open' => false,
@@ -1919,7 +1926,7 @@ echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']); ?>
 </select><small id="zq-new-tax-note" aria-live="polite"></small></div>
 </div>
 <input type="hidden" name="line_taxable_present" value="1">
-<table class="table" style="margin-top:14px"><thead><tr><th>Item</th><th>Model</th><th>Qty / Cartons</th><th>Area sq ft (flooring)</th><th>Waste %</th><th>Unit price</th><th title="Untick for labor/installation lines so auto tax excludes them">Taxable?</th><th>Note</th></tr></thead><tbody>
+<table class="table" style="margin-top:14px"><thead><tr><th>Item</th><th>Model</th><th>Qty / Cartons</th><th>Area sq ft (flooring)</th><th>Waste %</th><th>Unit price</th><th title="Untick for labor/installation lines so auto tax excludes them">Taxable?</th><th title="Shown to the customer on the quote, email and PDF. Staff-only notes go in Internal notes below.">Customer note</th></tr></thead><tbody>
 <?php for ($i = 0; $i < 5; $i++) { ?>
 <tr data-zq-carton-lb="0" data-zq-per-sqft-lb="0" data-zq-each-lb="0" data-zq-coverage-fallback="0"><td><input type="text" name="line_name[]" class="form-control" autocomplete="off" placeholder="Start typing to search…">
 <input type="hidden" name="line_products_id[]" value="0">
@@ -2109,6 +2116,11 @@ rating panel opens right here.</small></div>
 <input type="number" name="shipping_amount" id="zq-shipping-amount" step="any" min="0"
  class="form-control" value="<?php echo zq_e($q['shipping_amount']); ?>">
 <small>Always editable by hand — picking a rate below only fills this in.</small></div>
+<div><label>Shipping / fee label (shown to customer)</label>
+<input type="text" name="shipping_label" class="form-control" maxlength="128"
+ value="<?php echo zq_e($q['shipping_label'] ?? ''); ?>"
+ placeholder="Blank = automatic, e.g. Drop fee, Cabinet shipping">
+<small>What the amount above is called on the quote, email and PDF. Blank uses the fulfillment type (Shipping, Freight shipping, Local delivery...).</small></div>
 <div data-zq-show="ship_parcel ship_freight"><label>Carrier / service (shown to customer)</label>
 <input type="text" name="shipping_carrier" id="zq-shipping-carrier" class="form-control"
  maxlength="128" value="<?php echo zq_e($q['shipping_carrier'] ?? ''); ?>"
@@ -2320,7 +2332,7 @@ Freight/shipping is not taxed unless Settings say so.</small></div>
 <div class="card"><h3>Items &amp; pricing</h3>
 <div class="zq-table-wrap">
 <table class="table zq-list">
-<thead><tr><th>Item</th><th>Model</th><th>Qty / Cartons</th><th>Area sq ft</th><th>Coverage</th><th>Waste %</th><th>Unit price</th><th>Amount</th><th title="Untick for labor/installation lines so auto tax excludes them">Taxable?</th><th>Note</th></tr></thead><tbody>
+<thead><tr><th>Item</th><th>Model</th><th>Qty / Cartons</th><th>Area sq ft</th><th>Coverage</th><th>Waste %</th><th>Unit price</th><th>Amount</th><th title="Untick for labor/installation lines so auto tax excludes them">Taxable?</th><th title="Shown to the customer on the quote, email and PDF. Staff-only notes go in Internal notes below.">Customer note</th></tr></thead><tbody>
 <?php
 $editRows = $detailItems;
 for ($i = 0; $i < 3; $i++) $editRows[] = ['products_id' => 0, 'products_name' => '', 'products_model' => '', 'qty' => 1, 'unit_price' => '', 'area_sqft' => 0, 'coverage_sqft' => 0, 'waste_percent' => 0, 'unit_basis' => 'each', 'attributes' => '', 'note' => '', 'taxable' => 1];

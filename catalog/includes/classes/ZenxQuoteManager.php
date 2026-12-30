@@ -98,6 +98,79 @@ class ZenxQuoteManager
      *  separator — "3,964" is invalid there and the browser
      *  shows the box blank (Dec 23, 2026 Sergi quote). */
     public static function qtyInput($v): string { return rtrim(rtrim(number_format((float)$v, 2, '.', ''), '0'), '.'); }
+
+    /** Decode stored HTML entities and strip markup for customer copy. */
+    public static function cleanCustomerText($value, bool $multiline = false): string
+    {
+        $text = (string)$value;
+        for ($i = 0; $i < 3; $i++) {
+            $decoded = html_entity_decode($text, ENT_QUOTES, 'UTF-8');
+            if ($decoded === $text) break;
+            $text = $decoded;
+        }
+        $text = preg_replace('/<br\s*\/?>/i', "\n", $text) ?? $text;
+        $text = strip_tags($text);
+        $text = str_replace(["\xc2\xa0", '&nbsp;'], ' ', $text);
+        // Drop any entity that survived decoding rather than printing it.
+        $text = preg_replace('/&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);/i', '', $text) ?? $text;
+        $text = str_replace("\r\n", "\n", $text);
+        if ($multiline) {
+            $lines = array_map(static fn($line) => trim(preg_replace('/[ \t]+/', ' ', $line) ?? $line),
+                explode("\n", $text));
+            return trim(preg_replace("/\n{3,}/", "\n\n", implode("\n", $lines)) ?? '');
+        }
+        return trim(preg_replace('/\s+/u', ' ', $text) ?? $text);
+    }
+    /** True when text reads as staff-only working notes. */
+    private static function hasInternalWording(string $text): bool
+    {
+        return (bool)preg_match('/\b(confirm|assumption|assumed|internal|flag|do not send|'
+            . 'cost|markup|profit|dealer|prior portal|not in (the )?catalog|to choose|tbd|'
+            . 'before sending|staff|verify|per jimmie|free sink|estimated sticks|no tax)\b/i', $text)
+            || (bool)preg_match('/\bvia\s+[A-Z][A-Za-z&.-]+/', $text);
+    }
+    /**
+     * Customer-safe line note. The admin field is labelled as shown
+     * to the customer, but older quotes sometimes carry staff
+     * working notes there; those are withheld from email/PDF/page.
+     */
+    public static function customerLineNote(array $item): string
+    {
+        $note = self::cleanCustomerText($item['note'] ?? '');
+        return ($note === '' || self::hasInternalWording($note)) ? '' : $note;
+    }
+    /** Customer message with entities decoded and staff lines withheld. */
+    public static function customerMessageText(array $quote): string
+    {
+        $message = self::cleanCustomerText($quote['customer_message'] ?? '', true);
+        if ($message === '') return '';
+        $kept = [];
+        foreach (explode("\n", $message) as $line) {
+            if (!self::hasInternalWording($line)) $kept[] = $line;
+        }
+        return trim(implode("\n", $kept));
+    }
+    /** Service/fee lines never count as boxes, area or freight weight. */
+    public static function isServiceLineName(string $name): bool
+    {
+        $n = strtolower(self::cleanCustomerText($name));
+        if (preg_match('/\b(kit|kits|supplies|supply|material|materials)\b/', $n)) return false;
+        return (bool)preg_match('/\b(labor|labour|installation|installing|demo|demolition|'
+            . 'disposal|appliance moving|tariff fee|repair)\b/', $n)
+            || (bool)preg_match('/^install\b/', $n);
+    }
+    /** True once the v1.2.29 shipping-label column exists. */
+    public static function hasShippingLabelSchema(): bool
+    {
+        static $has = null;
+        if ($has === null) {
+            global $db;
+            $r = $db->Execute("SHOW COLUMNS FROM " . self::quotesTable()
+                . " LIKE 'shipping_label'");
+            $has = !$r->EOF;
+        }
+        return $has;
+    }
     public static function statuses(): array
     {
         return [
@@ -2105,6 +2178,8 @@ class ZenxQuoteManager
     /** Totals-line label for the shipping/delivery amount. */
     public static function shippingLabel(array $quote): string
     {
+        $custom = self::cleanCustomerText($quote['shipping_label'] ?? '');
+        if ($custom !== '') return $custom;
         $labels = [
             'pickup' => 'Pickup',
             'local_delivery' => 'Local delivery',
@@ -2338,15 +2413,31 @@ class ZenxQuoteManager
     public static function areaContext(array $it): string
     {
         $area = (float)($it['area_sqft'] ?? 0);
-        if ($area <= 0) return '';
+        if ($area <= 0 || self::isServiceLineName((string)($it['products_name'] ?? ''))) return '';
         $coverage = (float)($it['coverage_sqft'] ?? 0);
         $waste = (float)($it['waste_percent'] ?? 0);
+        $basis = (string)($it['unit_basis'] ?? 'each');
+        $qty = (float)($it['qty'] ?? 0);
         $parts = [self::qty($area) . ' sq ft requested'];
         if ($waste > 0) $parts[] = '+' . self::qty($waste) . '% waste';
         if ($coverage > 0) {
             $parts[] = self::qty($coverage) . ' sq ft/carton';
-            $parts[] = self::qty($it['qty'] ?? 0) . ' cartons (' . self::qty((float)($it['qty'] ?? 0) * $coverage) . ' sq ft coverage)';
-        } else {
+            if ($basis === 'carton') {
+                $cartons = $qty;
+                $covered = $qty * $coverage;
+            } elseif ($basis === 'sqft') {
+                // Qty is square feet on this basis, never cartons.
+                // Whole cartons are derived from coverage only.
+                $cartons = (int)ceil(max($qty, $area) / $coverage - 1e-9);
+                $covered = $cartons * $coverage;
+            } else {
+                return implode(' · ', $parts);
+            }
+            if ($cartons > 0) {
+                $parts[] = self::qty($cartons) . ' cartons ('
+                    . self::qty($covered) . ' sq ft coverage)';
+            }
+        } elseif ($basis === 'carton') {
             $parts[] = 'cartons to be confirmed';
         }
         return implode(' · ', $parts);
@@ -2466,6 +2557,7 @@ class ZenxQuoteManager
         foreach ($items as $it) {
             $qty = (float)($it['qty'] ?? 0);
             if ($qty <= 0 || trim((string)($it['products_name'] ?? '')) === '') continue;
+            if (self::isServiceLineName((string)$it['products_name'])) continue;
             $anyLine = true;
             $basis = (string)($it['unit_basis'] ?? 'each');
             $coverage = max(0.0, (float)($it['coverage_sqft'] ?? 0));
@@ -3962,6 +4054,8 @@ class ZenxQuoteManager
             . (array_key_exists('deposit_override', $quote) ? ", deposit_override = " . (int)$quote['deposit_override'] : '')
             . ", admin_notes = '" . zen_db_input((string)$quote['admin_notes']) . "'"
             . ", customer_message = '" . zen_db_input((string)$quote['customer_message']) . "'"
+            . (array_key_exists('shipping_label', $quote) && self::hasShippingLabelSchema()
+                ? ", shipping_label = '" . zen_db_input((string)$quote['shipping_label']) . "'" : '')
             . (array_key_exists('shipping_carrier', $quote)
                 ? ", shipping_carrier = '" . zen_db_input((string)$quote['shipping_carrier']) . "'"
                 . ", fulfillment_location = '" . zen_db_input((string)($quote['fulfillment_location'] ?? '')) . "'"
@@ -4142,40 +4236,74 @@ class ZenxQuoteManager
             && method_exists(self::class, 'paymentFormPdf');
     }
 
+    /** Discount label, with the percent when it is a clean % of subtotal. */
+    public static function discountLabel(array $totals): string
+    {
+        $discount = (float)($totals['discount'] ?? 0);
+        $subtotal = (float)($totals['subtotal'] ?? 0);
+        if ($discount > 0 && $subtotal > 0) {
+            $pct = $discount / $subtotal * 100;
+            $rounded = round($pct * 2) / 2;
+            if ($rounded > 0 && abs($pct - $rounded) < 0.01) {
+                return 'Discount (' . self::qty($rounded) . '% off subtotal)';
+            }
+        }
+        return 'Discount';
+    }
+    /** Tax label with rate and taxable basis when known. */
+    public static function taxBasisLabel(array $totals): string
+    {
+        $label = self::taxLabel($totals);
+        $base = (float)($totals['taxable_base'] ?? 0);
+        if ((float)($totals['tax'] ?? 0) > 0 && $base > 0) {
+            $label .= ' on ' . self::money($base)
+                . (!empty($totals['tax_on_shipping']) ? ' taxable amount' : ' taxable materials');
+        }
+        return $label;
+    }
+    /** Itemized customer quote lines + totals (email, PDF, reminders). */
     public static function quoteText(array $quote): string
     {
         $items = self::items((int)$quote['quote_id']);
         $t = self::totals($quote, $items);
         $lines = [];
         foreach ($items as $it) {
-            $unitLabel = ($it['unit_basis'] ?? 'each') === 'carton' ? ' cartons'
-                : ((($it['unit_basis'] ?? 'each') === 'sqft') ? ' sq ft' : '');
-            $lines[] = '- ' . $it['products_name'] . ($it['products_model'] !== '' ? ' (' . $it['products_model'] . ')' : '')
-                . ' x ' . self::qty($it['qty']) . $unitLabel . ' @ ' . self::money((float)$it['unit_price'])
+            $basis = (string)($it['unit_basis'] ?? 'each');
+            $unitLabel = $basis === 'carton' ? ' cartons'
+                : ($basis === 'sqft' ? ' sq ft' : '');
+            $name = self::cleanCustomerText($it['products_name'] ?? '');
+            $model = self::cleanCustomerText($it['products_model'] ?? '');
+            if ($model !== '' && stripos($name, $model) !== false) $model = '';
+            $lines[] = '- ' . $name . ($model !== '' ? ' (' . $model . ')' : '')
+                . ' x ' . self::qty($it['qty']) . $unitLabel
+                . ' @ ' . self::money((float)$it['unit_price'])
                 . ($unitLabel !== '' ? '/' . trim(str_replace('cartons', 'carton', $unitLabel)) : '')
                 . ' = ' . self::money((float)$it['qty'] * (float)$it['unit_price']);
             $ctx = self::areaContext($it);
             if ($ctx !== '') $lines[] = '  ' . $ctx;
-            if (trim((string)$it['note']) !== '') $lines[] = '  ' . $it['note'];
+            $note = self::customerLineNote($it);
+            if ($note !== '') $lines[] = '  ' . $note;
         }
         $qtyTotals = self::quantityTotalsText($items);
         if ($qtyTotals !== '') $lines[] = $qtyTotals;
         $barrierText = self::barrierText($quote, $items);
         if ($barrierText !== '') $lines[] = $barrierText;
         $lines[] = 'Subtotal: ' . self::money($t['subtotal']);
-        if ($t['discount'] > 0) $lines[] = 'Discount: -' . self::money($t['discount']);
+        if ($t['discount'] > 0) {
+            $lines[] = self::discountLabel($t) . ': -' . self::money($t['discount']);
+        }
         $fulfillment = self::normalizeFulfillment($quote['fulfillment'] ?? '');
         if ($fulfillment !== 'either') {
             $detail = self::fulfillmentDetail($quote);
             $lines[] = 'Fulfillment: ' . self::fulfillmentLabel($quote)
-                . ($detail !== '' ? ' — ' . $detail : '');
+                . ($detail !== '' ? ' — ' . self::cleanCustomerText($detail) : '');
         }
         $carrier = trim((string)($quote['shipping_carrier'] ?? ''));
         $lines[] = self::shippingLabel($quote)
             . (($fulfillment === 'ship_parcel' || $fulfillment === 'ship_freight')
-                && $carrier !== '' ? ' (' . $carrier . ')' : '')
+                && $carrier !== '' ? ' (' . self::cleanCustomerText($carrier) . ')' : '')
             . ': ' . self::money($t['shipping']);
-        $lines[] = self::taxLabel($t) . ': ' . self::money($t['tax'])
+        $lines[] = self::taxBasisLabel($t) . ': ' . self::money($t['tax'])
             . (!empty($t['tax_exempt']) ? ' (exempt)' : '');
         $lines[] = ($t['fee_percent'] > 0 ? 'Total before payment-method service fee: ' : 'Total: ')
             . self::money($t['total']);
@@ -4211,6 +4339,19 @@ class ZenxQuoteManager
                     . self::money($t['due_now_with_fee']);
             }
         }
+        return implode("\n", $lines);
+    }
+    /** Totals-only summary used when itemized email is turned off. */
+    public static function quoteSummaryText(array $quote): string
+    {
+        $t = self::totals($quote, self::items((int)$quote['quote_id']));
+        $lines = ['Subtotal: ' . self::money($t['subtotal'])];
+        if ($t['discount'] > 0) $lines[] = self::discountLabel($t) . ': -' . self::money($t['discount']);
+        $lines[] = self::shippingLabel($quote) . ': ' . self::money($t['shipping']);
+        $lines[] = self::taxBasisLabel($t) . ': ' . self::money($t['tax']);
+        $lines[] = 'Total: ' . self::money($t['total']);
+        $lines[] = $t['terms_label'] . ': ' . self::money($t['due_now']);
+        if ($t['balance'] > 0) $lines[] = $t['balance_label'] . ': ' . self::money($t['balance']);
         return implode("\n", $lines);
     }
 
@@ -4256,9 +4397,10 @@ class ZenxQuoteManager
                 . ($expText !== '' ? ' It is valid until ' . $expText . $when . '.' : '');
             $lines[] = '';
             $lines[] = self::quoteText($quote);
-            if (trim((string)($quote['customer_message'] ?? '')) !== '') {
+            $zqMessage = self::customerMessageText($quote);
+            if ($zqMessage !== '') {
                 $lines[] = '';
-                $lines[] = (string)$quote['customer_message'];
+                $lines[] = $zqMessage;
             }
             $lines[] = '';
             $lines[] = self::paymentChoicesText($quote, 'sent_before');
@@ -4291,9 +4433,95 @@ class ZenxQuoteManager
         return [$subject, implode("\n", $lines)];
     }
 
+    /** Itemized lines in the sent quote email? (default on) */
+    public static function itemizedEmail(): bool
+    {
+        return self::cfg('ITEMIZED_EMAIL', 'true') === 'true';
+    }
+    /** Attach the itemized quote PDF to the sent quote email? (default on) */
+    public static function attachQuotePdf(): bool
+    {
+        return self::cfg('ATTACH_QUOTE_PDF', 'true') === 'true';
+    }
+    /** Attachment filename for the itemized quote PDF. */
+    public static function quotePdfFilename(array $quote): string
+    {
+        return 'quote-' . preg_replace('/[^A-Za-z0-9-]+/', '-',
+            (string)$quote['quote_number']) . '.pdf';
+    }
+    /**
+     * [subject, body, attachments] for the quote email staff send
+     * with Save & send / Revise & resend. Preview and send share
+     * this builder, so what staff proof is exactly what the
+     * customer gets, attachment names included. Callers previewing
+     * a not-yet-sent quote pass a copy with status 'sent' so the
+     * subject matches the sent email.
+     */
+    public static function sentQuoteEmail(array $quote): array
+    {
+        $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
+        $subject = $store . ' quote ' . $quote['quote_number'] . ' — '
+            . self::statusLabel((string)$quote['status']);
+        $lines = ['Hello ' . ($quote['customer_name'] !== '' ? self::cleanCustomerText($quote['customer_name']) : 'there') . ',', ''];
+        $lines[] = 'Your quote ' . $quote['quote_number'] . ' is ready:';
+        if (self::attachQuotePdf()) {
+            $lines[] = 'The itemized quote is attached as a PDF ('
+                . self::quotePdfFilename($quote) . ')'
+                . (self::itemizedEmail() ? ' and listed below.' : '.');
+        }
+        $lines[] = '';
+        $lines[] = self::itemizedEmail() ? self::quoteText($quote) : self::quoteSummaryText($quote);
+        $message = self::customerMessageText($quote);
+        if ($message !== '') {
+            $lines[] = '';
+            $lines[] = $message;
+        }
+        $exp = trim((string)($quote['expiry_date'] ?? ''));
+        if ($exp !== '' && $exp !== '0000-00-00') {
+            $lines[] = '';
+            $lines[] = 'This quote is valid until ' . date('F j, Y', strtotime($exp)) . '.';
+        }
+        $lines[] = '';
+        $lines[] = self::paymentChoicesText($quote,
+            self::attachPaymentForms() ? 'attached' : 'ask');
+        $lines[] = '';
+        $lines[] = 'Your quote / pay link (accept, decline, or ask a question — no login needed):';
+        $lines[] = self::plainUrl($quote);
+        $terms = trim(self::cfg('TERMS', ''));
+        if ($terms !== '') {
+            $lines[] = '';
+            $lines[] = self::cleanCustomerText($terms, true);
+        }
+        $lines[] = '';
+        $lines[] = 'Thank you,';
+        $lines[] = $store;
+        $attachments = [];
+        if (self::attachQuotePdf()) {
+            $attachments[] = ['raw_data' => self::pdf($quote),
+                'name' => self::quotePdfFilename($quote),
+                'mime_type' => 'application/pdf'];
+        }
+        if (self::attachPaymentForms()) {
+            foreach (['check', 'credit_card'] as $formKind) {
+                $attachments[] = ['raw_data' => self::paymentFormPdf($quote, $formKind),
+                    'name' => ($formKind === 'check' ? 'check' : 'credit-card')
+                        . '-authorization-quote-'
+                        . preg_replace('/[^A-Za-z0-9-]+/', '-', (string)$quote['quote_number']) . '.pdf',
+                    'mime_type' => 'application/pdf'];
+            }
+        }
+        return [$subject, implode("\n", $lines), $attachments];
+    }
+
     public static function emailCustomer(array $quote, string $kind, string $note = '', bool $force = false): void
     {
         if (!$force && self::cfg('EMAIL_CUSTOMER', 'true') !== 'true') return;
+        if ($kind === 'sent') {
+            [$subject, $body, $attachments] = self::sentQuoteEmail($quote);
+            self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
+                $subject, $body, '', $attachments);
+            return;
+        }
         if ($kind === 'reminder' || $kind === 'expired') {
             [$subject, $body] = self::reminderEmailText($quote, $kind);
             $fromName = trim(self::cfg('REMINDER_FROM_NAME', ''));
@@ -5212,51 +5440,245 @@ class ZenxQuoteManager
         self::setStatus($quoteId, 'converted', 'Converted to order #' . $orderId . ' through checkout.', 0, false);
         self::emailAdmin(self::getQuote($quoteId), 'converted');
     }
-    /** Simple text PDF (no library needed) of the quote. */
+    /**
+     * Itemized quote PDF (no library needed), laid out like an
+     * order invoice: store header, customer, every line with
+     * model/qty/unit price/amount, then subtotal, discount,
+     * shipping/drop fee under its own label, tax with basis,
+     * total, deposit and balance. Multi-page; long names wrap.
+     * Customer copy only — internal notes never print.
+     */
     public static function pdf(array $quote): string
     {
-        $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Store';
-        $text = $store . "\nQuote " . $quote['quote_number'] . "\n"
-            . 'Customer: ' . $quote['customer_name'] . ' <' . $quote['customer_email'] . ">\n"
-            . ($quote['customer_phone'] !== '' ? 'Phone: ' . $quote['customer_phone'] . "\n" : '')
-            . 'Status: ' . self::statusLabel((string)$quote['status']) . "\n"
-            . (trim((string)($quote['expiry_date'] ?? '')) !== '' && $quote['expiry_date'] !== '0000-00-00'
-                ? 'Valid until: ' . date('F j, Y', strtotime((string)$quote['expiry_date'])) . "\n" : '')
-            . "\n" . self::quoteText($quote) . "\n";
-        if (trim((string)$quote['customer_message']) !== '') $text .= "\n" . $quote['customer_message'] . "\n";
-        $terms = trim(self::cfg('TERMS', ''));
-        if ($terms !== '') $text .= "\n" . $terms . "\n";
-        $text .= "\nAccept online: " . self::plainUrl($quote) . "\n";
-        $lines = [];
-        foreach (explode("\n", $text) as $line) {
-            foreach (explode("\n", wordwrap($line, 95, "\n", true)) as $wrapped) $lines[] = $wrapped;
-        }
-        $escape = static function (string $s): string {
+        $store = defined('STORE_NAME') ? self::cleanCustomerText(STORE_NAME) : 'Store';
+        $items = self::items((int)$quote['quote_id']);
+        $t = self::totals($quote, $items);
+        $pages = [[]];
+        $page = 0;
+        $y = 0.0;
+        $esc = static function (string $s): string {
             $s = iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s);
             return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], (string)$s);
         };
-        $content = "BT /F1 11 Tf 50 750 Td 14 TL\n";
-        foreach (array_slice($lines, 0, 48) as $i => $line) {
-            $content .= ($i === 0 ? '' : "T*\n") . '(' . $escape($line) . ") Tj\n";
+        $width = static function (string $s, float $size, bool $bold = false): float {
+            // Helvetica average advance, good enough for right-align.
+            return strlen(iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s) ?: $s)
+                * $size * ($bold ? 0.56 : 0.52);
+        };
+        $text = function (float $x, float $yy, float $size, bool $bold, string $str) use (&$pages, &$page, $esc) {
+            $pages[$page][] = 'BT /' . ($bold ? 'F2' : 'F1') . ' ' . $size
+                . ' Tf ' . round($x, 1) . ' ' . round($yy, 1) . ' Td ('
+                . $esc($str) . ') Tj ET';
+        };
+        $right = function (float $xRight, float $yy, float $size, bool $bold, string $str)
+            use ($text, $width) {
+            $text($xRight - $width($str, $size, $bold), $yy, $size, $bold, $str);
+        };
+        $rule = function (float $yy) use (&$pages, &$page) {
+            $pages[$page][] = '0.6 w 48 ' . round($yy, 1) . ' m 564 ' . round($yy, 1) . ' l S';
+        };
+        $wrap = static function (string $str, int $chars): array {
+            $str = trim($str);
+            if ($str === '') return [];
+            return explode("\n", wordwrap($str, max(8, $chars), "\n", false));
+        };
+        $header = function (bool $first) use (&$y, $text, $right, $rule, $store, $quote) {
+            $text(48, 748, 16, true, $store);
+            $right(564, 748, 16, true, 'QUOTE');
+            $y = 730;
+            $address = defined('STORE_NAME_ADDRESS')
+                ? self::cleanCustomerText(STORE_NAME_ADDRESS, true) : '';
+            foreach (explode("\n", $address) as $line) {
+                if (trim($line) === '' || trim($line) === $store) continue;
+                $text(48, $y, 9, false, trim($line));
+                $y -= 11;
+            }
+            $right(564, 730, 10, true, (string)$quote['quote_number']);
+            $exp = trim((string)($quote['expiry_date'] ?? ''));
+            if ($exp !== '' && $exp !== '0000-00-00') {
+                $right(564, 717, 9, false, 'Valid until: ' . date('F j, Y', strtotime($exp)));
+            }
+            if ($first) {
+                $y = min($y, 700);
+                $text(48, $y, 10, true, 'Customer');
+                $y -= 13;
+                $text(48, $y, 10, false, self::cleanCustomerText($quote['customer_name'] ?? ''));
+                $y -= 12;
+                $contact = trim(self::cleanCustomerText($quote['customer_email'] ?? '')
+                    . (!empty($quote['customer_phone'])
+                        ? '  ' . self::cleanCustomerText($quote['customer_phone']) : ''));
+                if ($contact !== '') { $text(48, $y, 9, false, $contact); $y -= 12; }
+                $y -= 4;
+            } else {
+                $y = min($y - 4, 700);
+            }
+            $rule($y); $y -= 16;
+            $text(48, $y, 9, true, 'Item');
+            $text(318, $y, 9, true, 'Model');
+            $right(430, $y, 9, true, 'Qty');
+            $right(500, $y, 9, true, 'Unit price');
+            $right(564, $y, 9, true, 'Amount');
+            $y -= 6;
+            $rule($y); $y -= 15;
+        };
+        $newPage = function () use (&$pages, &$page, $header) {
+            $pages[] = [];
+            $page++;
+            $header(false);
+        };
+        $header(true);
+        foreach ($items as $it) {
+            $basis = (string)($it['unit_basis'] ?? 'each');
+            $qtyText = self::qty($it['qty'])
+                . ($basis === 'carton' ? ' cartons' : ($basis === 'sqft' ? ' sq ft' : ''));
+            $unitText = self::money((float)$it['unit_price'])
+                . ($basis === 'carton' ? '/carton' : ($basis === 'sqft' ? '/sq ft' : ''));
+            $nameLines = $wrap(self::cleanCustomerText($it['products_name'] ?? ''), 54);
+            $modelLines = $wrap(self::cleanCustomerText($it['products_model'] ?? ''), 17);
+            $subLines = [];
+            $ctx = self::areaContext($it);
+            if ($ctx !== '') $subLines = array_merge($subLines, $wrap($ctx, 62));
+            $note = self::customerLineNote($it);
+            if ($note !== '') $subLines = array_merge($subLines, $wrap($note, 62));
+            $rowLines = max(count($nameLines), count($modelLines), 1) + count($subLines);
+            $rowHeight = $rowLines * 11 + 5;
+            if ($y - $rowHeight < 70) $newPage();
+            $rowY = $y;
+            foreach ($nameLines as $i => $line) $text(48, $rowY - $i * 11, 9.5, false, $line);
+            foreach ($modelLines as $i => $line) $text(318, $rowY - $i * 11, 8.5, false, $line);
+            $right(430, $rowY, 9.5, false, $qtyText);
+            $right(500, $rowY, 9.5, false, $unitText);
+            $right(564, $rowY, 9.5, false,
+                self::money((float)$it['qty'] * (float)$it['unit_price']));
+            $subY = $rowY - max(count($nameLines), count($modelLines), 1) * 11;
+            foreach ($subLines as $line) {
+                $text(58, $subY, 8.5, false, $line);
+                $subY -= 11;
+            }
+            $y -= $rowHeight;
         }
-        $content .= 'ET';
-        $objects = [];
-        $objects[] = '<< /Type /Catalog /Pages 2 0 R >>';
-        $objects[] = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
-        $objects[] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]'
-            . ' /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>';
-        $objects[] = '<< /Length ' . strlen($content) . " >>\nstream\n" . $content . "\nendstream";
-        $objects[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+        $qtyTotals = self::quantityTotalsText($items);
+        if ($qtyTotals !== '') {
+            if ($y < 100) $newPage();
+            $y -= 2;
+            foreach ($wrap($qtyTotals, 95) as $line) {
+                $text(48, $y, 9, false, $line);
+                $y -= 12;
+            }
+        }
+        $barrierText = self::barrierText($quote, $items);
+        if ($barrierText !== '') {
+            foreach ($wrap($barrierText, 95) as $line) {
+                if ($y < 80) $newPage();
+                $text(48, $y, 9, false, $line);
+                $y -= 12;
+            }
+        }
+        // Totals block; keep it together on one page where possible.
+        if ($y < 230) $newPage();
+        $y -= 6;
+        $rule($y); $y -= 18;
+        $totalRow = function (string $label, string $amount, bool $bold = false, float $size = 10)
+            use (&$y, $text, $right, $wrap) {
+            $labelLines = $wrap($label, $size > 10 ? 33 : 40);
+            foreach ($labelLines as $i => $line) {
+                $text(300, $y - $i * 12, $size, $bold, $line);
+            }
+            $right(564, $y, $size, $bold, $amount);
+            $y -= max(1, count($labelLines)) * 12 + 3;
+        };
+        $totalRow('Subtotal', self::money($t['subtotal']));
+        if ($t['discount'] > 0) {
+            $totalRow(self::discountLabel($t), '-' . self::money($t['discount']));
+        }
+        $fulfillment = self::normalizeFulfillment($quote['fulfillment'] ?? '');
+        if ($fulfillment !== 'either') {
+            $detail = self::fulfillmentDetail($quote);
+            $totalRow('Fulfillment: ' . self::fulfillmentLabel($quote)
+                . ($detail !== '' ? ' — ' . self::cleanCustomerText($detail) : ''), '');
+        }
+        $carrier = trim((string)($quote['shipping_carrier'] ?? ''));
+        $totalRow(self::shippingLabel($quote)
+            . (($fulfillment === 'ship_parcel' || $fulfillment === 'ship_freight')
+                && $carrier !== '' ? ' (' . self::cleanCustomerText($carrier) . ')' : ''),
+            self::money($t['shipping']));
+        $totalRow(self::taxBasisLabel($t), self::money($t['tax'])
+            . (!empty($t['tax_exempt']) ? ' (exempt)' : ''));
+        $y -= 2;
+        $pages[$page][] = '0.8 w 300 ' . round($y, 1) . ' m 564 ' . round($y, 1) . ' l S';
+        $y -= 17;
+        $totalRow($t['fee_percent'] > 0 ? 'Total before payment-method service fee' : 'Total',
+            self::money($t['total']), true, 11.5);
+        $totalRow($t['terms_label'], self::money($t['due_now']), true);
+        if ($t['balance'] > 0) {
+            $totalRow($t['balance_label'], self::money($t['balance']), true);
+        }
+        if ($t['fee_percent'] > 0) {
+            [$feeLabels, $freeLabels] = self::paymentFeeMethodLabels();
+            $pct = self::qty($t['fee_percent']) . '%';
+            if ($t['payment_method'] !== '' && $t['fee_applies']) {
+                $totalRow('Due now including ' . $pct . ' service fee',
+                    self::money($t['due_now_with_fee']));
+            } elseif ($t['payment_method'] === '') {
+                $totalRow($t['terms_label'] . ' by ' . implode(', ', $freeLabels)
+                    . ' (no service fee)', self::money($t['due_now']));
+                $totalRow($t['terms_label'] . ' by ' . implode(' or ', $feeLabels)
+                    . ' (includes ' . $pct . ' service fee)',
+                    self::money($t['due_now_with_fee']));
+            }
+        }
+        $message = self::customerMessageText($quote);
+        $terms = trim(self::cfg('TERMS', ''));
+        $tail = [];
+        if ($message !== '') $tail[] = $message;
+        if ($terms !== '') $tail[] = self::cleanCustomerText($terms, true);
+        $tail[] = 'Accept online: ' . self::plainUrl($quote);
+        $y -= 10;
+        foreach ($tail as $block) {
+            foreach (explode("\n", $block) as $rawLine) {
+                $wrapped = strlen($rawLine) > 98
+                    ? explode("\n", wordwrap($rawLine, 98, "\n", true))
+                    : $wrap($rawLine, 98);
+                foreach ($wrapped as $line) {
+                    if ($y < 60) $newPage();
+                    $text(48, $y, 9, false, $line);
+                    $y -= 12;
+                }
+            }
+            $y -= 6;
+        }
+        $pageCount = count($pages);
+        foreach ($pages as $i => $cmds) {
+            $pages[$i][] = 'BT /F1 8 Tf 48 36 Td (Quote '
+                . $esc((string)$quote['quote_number']) . ' — page '
+                . ($i + 1) . ' of ' . $pageCount . ') Tj ET';
+        }
+        // Objects: 1 catalog, 2 pages, 3/4 fonts, then page+content pairs.
+        $objs = [];
+        $kids = [];
+        for ($i = 0; $i < $pageCount; $i++) $kids[] = (5 + $i * 2) . ' 0 R';
+        $objs[] = '<< /Type /Catalog /Pages 2 0 R >>';
+        $objs[] = '<< /Type /Pages /Kids [' . implode(' ', $kids) . '] /Count ' . $pageCount . ' >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
+        foreach ($pages as $cmds) {
+            $stream = implode("\n", $cmds);
+            $contentId = count($objs) + 2;
+            $objs[] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
+                . '/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents '
+                . $contentId . ' 0 R >>';
+            $objs[] = '<< /Length ' . strlen($stream) . " >>\nstream\n" . $stream . "\nendstream";
+        }
         $pdf = "%PDF-1.4\n";
         $offsets = [];
-        foreach ($objects as $i => $obj) {
+        foreach ($objs as $i => $obj) {
             $offsets[] = strlen($pdf);
             $pdf .= ($i + 1) . " 0 obj\n" . $obj . "\nendobj\n";
         }
         $xref = strlen($pdf);
-        $pdf .= 'xref' . "\n0 " . (count($objects) + 1) . "\n0000000000 65535 f \n";
+        $pdf .= 'xref' . "\n0 " . (count($objs) + 1) . "\n0000000000 65535 f \n";
         foreach ($offsets as $off) $pdf .= sprintf("%010d 00000 n \n", $off);
-        $pdf .= 'trailer' . "\n<< /Size " . (count($objects) + 1) . " /Root 1 0 R >>\nstartxref\n" . $xref . "\n%%EOF";
+        $pdf .= 'trailer' . "\n<< /Size " . (count($objs) + 1) . " /Root 1 0 R >>\nstartxref\n" . $xref . "\n%%EOF";
         return $pdf;
     }
 }

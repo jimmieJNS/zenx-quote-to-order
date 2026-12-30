@@ -5,7 +5,7 @@ if (!defined('IS_ADMIN_FLAG')) {
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
 /**
- * zenX Quote-to-Order & Pay Link installer (v1.2.28).
+ * zenX Quote-to-Order & Pay Link installer (v1.2.29).
  * Creates quote tables, Configuration > zenX Quote-to-Order settings,
  * the Customers > zenX Quotes admin page, and enables the quote
  * order-total adjustment and session-guarded quote shipping
@@ -100,6 +100,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             admin_notes text,
             subtotal decimal(12,2) NOT NULL DEFAULT 0.00,
             shipping_amount decimal(12,2) NOT NULL DEFAULT 0.00,
+            shipping_label varchar(128) NOT NULL DEFAULT '',
             tax_amount decimal(12,2) NOT NULL DEFAULT 0.00,
             tax_exempt tinyint(1) NOT NULL DEFAULT 0,
             tax_override tinyint(1) NOT NULL DEFAULT 0,
@@ -214,6 +215,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             'photo_path' => "varchar(255) NOT NULL DEFAULT ''",
             'photo_name' => "varchar(255) NOT NULL DEFAULT ''",
             // v1.2.4 fulfillment types + rating panel.
+            'shipping_label' => "varchar(128) NOT NULL DEFAULT ''",
             'shipping_carrier' => "varchar(128) NOT NULL DEFAULT ''",
             'fulfillment_location' => "varchar(255) NOT NULL DEFAULT ''",
             'fulfillment_note' => "varchar(255) NOT NULL DEFAULT ''",
@@ -428,6 +430,8 @@ class ScriptedInstaller extends ScriptedInstallBase
             'ZENX_QUOTE_TERMS' => ['Quote Terms', '', 'Terms shown on the quote page, PDF and quote email (optional).', null],
             'ZENX_QUOTE_EMAIL_CUSTOMER' => ['Email Customer on Updates', 'true', 'Email the customer when a quote is received, sent, reminded and converted.', $bool],
             'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => ['Attach Payment Forms to Quote Email', 'true', 'Attach the quote-specific Check Authorization and Credit Card Authorization forms to the sent quote email, and spell out the three payment choices before the pay link: check (no service fee, form attached), Zelle (no service fee), then card/PayPal online including the service fee. Turn off to send the pay link without the forms (staff can still send a form from quote detail).', $bool],
+            'ZENX_QUOTE_ITEMIZED_EMAIL' => ['Itemized Quote Email', 'true', 'List every quote line (item, model, quantity, unit price and amount) plus subtotal, discount, shipping/drop fee, tax, total, deposit and balance in the sent quote email, like an order invoice. Turn off to email totals only (the attached PDF and pay link still show every line).', $bool],
+            'ZENX_QUOTE_ATTACH_QUOTE_PDF' => ['Attach Itemized Quote PDF', 'true', 'Attach the itemized quote PDF to the sent quote email, in addition to the payment authorization forms when those are enabled. Preview email lists it before sending. Turn off to send the pay link without the quote PDF attached.', $bool],
             'ZENX_QUOTE_EMAIL_ADMIN' => ['Email Admin on Quote Activity', 'true', 'Email the store on new requests, acceptances, declines and questions.', $bool],
             'ZENX_QUOTE_ADMIN_EMAIL' => ['Admin Notification Email', '', 'Where quote notices go. Blank = store owner email.', null],
             'ZENX_QUOTE_AREA_ENABLED' => ['Area (Square Foot) Quoting', 'false', 'For products under the area categories below, ask square feet to cover instead of qty and convert to whole cartons using coverage.', $bool],

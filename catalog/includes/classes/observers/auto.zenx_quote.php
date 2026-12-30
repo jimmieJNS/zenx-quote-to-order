@@ -183,7 +183,7 @@ fieldset.zqq-field{border:0;padding:0}
 <?php } ?>
 </style>
 <?php if ($questionnaire) { ?>
-<div class="zqq-overlay" id="zqqOverlay" data-zenx-quote-version="1.2.28" hidden>
+<div class="zqq-overlay" id="zqqOverlay" data-zenx-quote-version="1.2.29" hidden>
   <div class="zqq-modal" role="dialog" aria-modal="true" aria-labelledby="zqqTitle" aria-describedby="zqqIntro">
     <div class="zqq-head">
       <h2 id="zqqTitle"><?php echo $e(ZenxQuoteManager::questionnaireTitle()); ?></h2>

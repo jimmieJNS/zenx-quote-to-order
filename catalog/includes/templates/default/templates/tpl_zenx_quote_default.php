@@ -122,7 +122,7 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
     <?php foreach ($zenxQuoteItems as $it) { ?>
       <tr><td class="zenx-quote-cell-item"><?php echo $e($it['products_name']); ?><?php if ($it['products_model'] !== '') { ?> (<?php echo $e($it['products_model']); ?>)<?php } ?>
       <?php $ctx = ZenxQuoteManager::areaContext($it); if ($ctx !== '') { ?><br><small><?php echo $e($ctx); ?></small><?php } ?>
-      <?php if (trim((string)$it['note']) !== '') { ?><br><small><?php echo $e($it['note']); ?></small><?php } ?></td>
+      <?php $zqNote = ZenxQuoteManager::customerLineNote($it); if ($zqNote !== '') { ?><br><small><?php echo $e($zqNote); ?></small><?php } ?></td>
       <td data-label="Qty"><?php echo $e(ZenxQuoteManager::qty($it['qty'])); ?><?php echo ($it['unit_basis'] ?? 'each') === 'carton' ? ' cartons' : ((($it['unit_basis'] ?? 'each') === 'sqft') ? ' sq ft' : ''); ?></td>
       <?php if (!$zqUnpriced) { ?><td data-label="Unit price"><?php echo $e(ZenxQuoteManager::money((float)$it['unit_price'])); ?><?php echo ($it['unit_basis'] ?? 'each') === 'carton' ? '/carton' : ((($it['unit_basis'] ?? 'each') === 'sqft') ? '/sq ft' : ''); ?></td>
       <td class="zenx-quote-cell-amount" data-label="Amount"><?php echo $e(ZenxQuoteManager::money((float)$it['qty'] * (float)$it['unit_price'])); ?></td><?php } ?></tr>
@@ -141,9 +141,9 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
     <?php if ($zqQtyTotals['sqft_complete']) { ?><div><span>Total sq ft</span><strong><?php echo $e(number_format($zqQtyTotals['sqft'], 2)); ?> sq ft</strong></div><?php } ?>
     <?php if ($zqQtyTotals['weight_complete']) { ?><div><span>Total weight</span><strong><?php echo $e(number_format(round($zqQtyTotals['weight_lb']))); ?> lb</strong></div><?php } ?>
     <div><span>Subtotal</span><strong><?php echo $e(ZenxQuoteManager::money($t['subtotal'])); ?></strong></div>
-    <?php if ($t['discount'] > 0) { ?><div><span>Discount</span><strong>&minus;<?php echo $e(ZenxQuoteManager::money($t['discount'])); ?></strong></div><?php } ?>
+    <?php if ($t['discount'] > 0) { ?><div><span><?php echo $e(ZenxQuoteManager::discountLabel($t)); ?></span><strong>&minus;<?php echo $e(ZenxQuoteManager::money($t['discount'])); ?></strong></div><?php } ?>
     <div><span><?php echo $e(ZenxQuoteManager::shippingLabel($q)); ?><?php if (in_array($zqFulfillmentType, ['ship_parcel', 'ship_freight'], true) && trim((string)($q['shipping_carrier'] ?? '')) !== '') { ?> (<?php echo $e($q['shipping_carrier']); ?>)<?php } ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['shipping'])); ?></strong></div>
-    <div><span><?php echo $e(ZenxQuoteManager::taxLabel($t)); ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['tax'])); ?><?php echo !empty($t['tax_exempt']) ? ' (exempt)' : ''; ?></strong></div>
+    <div><span><?php echo $e(ZenxQuoteManager::taxBasisLabel($t)); ?></span><strong><?php echo $e(ZenxQuoteManager::money($t['tax'])); ?><?php echo !empty($t['tax_exempt']) ? ' (exempt)' : ''; ?></strong></div>
     <?php if ($t['fee_percent'] > 0) { [$zqFeeLabels, $zqFreeLabels] = ZenxQuoteManager::paymentFeeMethodLabels(); ?>
     <div class="zenx-quote-total-row"><span>Total before payment-method service fee</span><strong><?php echo $e(ZenxQuoteManager::money($t['total'])); ?></strong></div>
     <div><span><?php echo $e($t['terms_label']); ?> by <?php echo $e(implode(', ', $zqFreeLabels)); ?> (no service fee)</span><strong><?php echo $e(ZenxQuoteManager::money($t['due_now'])); ?></strong></div>
@@ -158,8 +158,8 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
   </div>
   <?php } ?>
 
-  <?php if (trim((string)$q['customer_message']) !== '') { ?>
-    <div class="zenx-quote-box"><h2>A note from us</h2><?php echo nl2br($e($q['customer_message'])); ?></div>
+  <?php $zqCustomerMessage = ZenxQuoteManager::customerMessageText($q); if ($zqCustomerMessage !== '') { ?>
+    <div class="zenx-quote-box"><h2>A note from us</h2><?php echo nl2br($e($zqCustomerMessage)); ?></div>
   <?php } ?>
   <?php $terms = trim(ZenxQuoteManager::cfg('TERMS', '')); if ($terms !== '') { ?>
     <p><small><?php echo nl2br($e($terms)); ?></small></p>
