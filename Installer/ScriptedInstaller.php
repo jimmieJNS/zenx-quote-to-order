@@ -5,7 +5,7 @@ if (!defined('IS_ADMIN_FLAG')) {
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
 /**
- * zenX Quote-to-Order & Pay Link installer (v1.2.32).
+ * zenX Quote-to-Order & Pay Link installer (v1.2.33).
  * Creates quote tables, Configuration > zenX Quote-to-Order settings,
  * the Customers > zenX Quotes admin page, and enables the quote
  * order-total adjustment and session-guarded quote shipping
@@ -450,6 +450,8 @@ class ScriptedInstaller extends ScriptedInstallBase
             'ZENX_QUOTE_EMAIL_CUSTOMER' => ['Email Customer on Updates', 'true', 'Email the customer when a quote is received, sent, reminded and converted.', $bool],
             'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => ['Attach Payment Forms to Quote Email', 'true', 'Attach the quote-specific Check Authorization and Credit Card Authorization forms to the sent quote email, and spell out the three payment choices before the pay link: check (no service fee, form attached), Zelle (no service fee), then card/PayPal online including the service fee. Turn off to send the pay link without the forms (staff can still send a form from quote detail).', $bool],
             'ZENX_QUOTE_ITEMIZED_EMAIL' => ['Itemized Quote Email', 'true', 'List every quote line (item, model, quantity, unit price and amount) plus subtotal, discount, shipping/drop fee, tax, total, deposit and balance in the sent quote email, like an order invoice. Turn off to email totals only (the attached PDF and pay link still show every line).', $bool],
+            'ZENX_QUOTE_DOC_LOGO' => ['Document Logo', '', 'Logo shown top-right on the quote email, quote PDF and payment authorization forms. Blank (default) = your template logo, else the classic header logo image. Or enter a catalog-relative path (e.g. images/my-logo.png) or a full https:// URL. PNG, JPG and GIF work; a transparent PNG is flattened onto white in PDFs.', null],
+            'ZENX_QUOTE_DOC_ACCENT_COLOR' => ['Document Accent Colour', '#1b3a5c', 'Hex colour for document headings, the item-table header and the pay-link button in the quote email, quote PDF and payment forms. Default is navy (#1b3a5c); enter any #rrggbb colour to match your branding.', null],
             'ZENX_QUOTE_ATTACH_QUOTE_PDF' => ['Attach Itemized Quote PDF', 'true', 'Attach the itemized quote PDF to the sent quote email, in addition to the payment authorization forms when those are enabled. Preview email lists it before sending. Turn off to send the pay link without the quote PDF attached.', $bool],
             'ZENX_QUOTE_EMAIL_ADMIN' => ['Email Admin on Quote Activity', 'true', 'Email the store on new requests, acceptances, declines and questions.', $bool],
             'ZENX_QUOTE_ADMIN_EMAIL' => ['Admin Notification Email', '', 'Where quote notices go. Blank = store owner email.', null],

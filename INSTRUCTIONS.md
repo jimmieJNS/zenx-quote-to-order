@@ -632,6 +632,36 @@ hide the question entirely. Saved forms add the built-in question in
 the Form builder (Ask: product add-ons seeds unsaved forms and the
 Flooring preset). Installer adds three settings; no database change.
 
+## v1.2.33 (2026-12-30)
+
+- **Branded customer documents.** The quote email now sends a branded
+  HTML part beside the unchanged plain-text part: store
+  name/address/phone on the left, the store logo on the right, an
+  accent bar, an itemized table (product image, qty, item, model,
+  unit price, amount) with totals/deposit/balance, the payment
+  choices, and a pay-link button. The same PDF and payment-form
+  attachments ride along as before. Reminder/expired emails and the
+  check/credit-card form emails share the branded shell.
+- The **quote PDF** and both **payment authorization forms** get the
+  matching header (logo right, name/address/phone left — the store
+  name and phone print once even when the store address block
+  repeats them), an accent (navy by default) item-table header band,
+  and zebra rows.
+- Logo and colour come from store settings/constants (template
+  logo, then the classic header logo) plus two optional settings —
+  **Document Logo** and **Document Accent Colour** — in
+  Settings > Pricing & terms. Nothing store-specific is hardcoded,
+  and every document renders cleanly when a shop has no logo.
+- Catalog and admin manager copies are now **identical**: the catalog
+  copy gains the payment-form PDF/email (a quote sent from either
+  side attaches the forms), the admin copy gains the checkout
+  shipping selection.
+- Quote conversion keeps the structured delivery address and falls
+  back to the stock address format instead of ever writing format 0.
+- Preview email (and the payment-form preview) show the branded
+  HTML exactly as sent, with the plain-text part below it.
+- Installer adds two settings; no database change.
+
 ## v1.2.32 (2026-12-30)
 
 - Paid quote checkout now guarantees the order carries the quoted

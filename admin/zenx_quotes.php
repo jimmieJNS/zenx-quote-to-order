@@ -630,7 +630,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'ZENX_QUOTE_REMINDER_MODE', 'ZENX_QUOTE_REMINDER_DAYS',
             'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE', 'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS',
             'ZENX_QUOTE_REMINDER_DIGEST', 'ZENX_QUOTE_REMINDER_DIGEST_EMAIL',
-            'ZENX_QUOTE_REMINDER_FROM_NAME', 'ZENX_QUOTE_TERMS', 'ZENX_QUOTE_EMAIL_CUSTOMER', 'ZENX_QUOTE_ITEMIZED_EMAIL', 'ZENX_QUOTE_ATTACH_QUOTE_PDF', 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS',
+            'ZENX_QUOTE_REMINDER_FROM_NAME', 'ZENX_QUOTE_TERMS', 'ZENX_QUOTE_EMAIL_CUSTOMER', 'ZENX_QUOTE_ITEMIZED_EMAIL', 'ZENX_QUOTE_ATTACH_QUOTE_PDF', 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS', 'ZENX_QUOTE_DOC_LOGO', 'ZENX_QUOTE_DOC_ACCENT_COLOR',
             'ZENX_QUOTE_EMAIL_ADMIN', 'ZENX_QUOTE_ADMIN_EMAIL', 'ZENX_QUOTE_AREA_ENABLED',
             'ZENX_QUOTE_AREA_CATEGORIES', 'ZENX_QUOTE_AREA_WASTE_PERCENT', 'ZENX_QUOTE_AREA_PRICE_BASIS',
             'ZENX_QUOTE_FULFILLMENT_TYPES', 'ZENX_QUOTE_RATING_ENABLED',
@@ -1437,6 +1437,8 @@ $fields = [
  'ZENX_QUOTE_ITEMIZED_EMAIL' => ['Itemized quote email (every line, like an order invoice)', 'bool'],
  'ZENX_QUOTE_ATTACH_QUOTE_PDF' => ['Attach itemized quote PDF to quote email', 'bool'],
  'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => ['Attach check + credit card forms to quote email (three payment choices before the pay link)', 'bool'],
+ 'ZENX_QUOTE_DOC_LOGO' => ['Document logo (blank = template/header logo; or images/my-logo.png or full https:// URL)', 'text'],
+ 'ZENX_QUOTE_DOC_ACCENT_COLOR' => ['Document accent colour (hex, e.g. #1b3a5c navy)', 'text'],
  'ZENX_QUOTE_EMAIL_ADMIN' => ['Email admin on quote activity', 'bool'],
  'ZENX_QUOTE_ADMIN_EMAIL' => ['Admin notification email (blank = store owner)', 'text'],
  'ZENX_QUOTE_AREA_ENABLED' => ['Area (square foot) quoting', 'bool'],
@@ -1536,6 +1538,8 @@ $zqDefaults = [
  'ZENX_QUOTE_ITEMIZED_EMAIL' => 'Yes',
  'ZENX_QUOTE_ATTACH_QUOTE_PDF' => 'Yes',
  'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => 'Yes',
+ 'ZENX_QUOTE_DOC_LOGO' => 'blank (template/header logo)',
+ 'ZENX_QUOTE_DOC_ACCENT_COLOR' => '#1b3a5c (navy)',
  'ZENX_QUOTE_EMAIL_ADMIN' => 'Yes',
  'ZENX_QUOTE_ADMIN_EMAIL' => 'blank (store owner email)',
  'ZENX_QUOTE_AREA_ENABLED' => 'No',
@@ -1642,7 +1646,8 @@ $zqSections = [
       'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT', 'ZENX_QUOTE_PAYMENT_FEE_PERCENT',
       'ZENX_QUOTE_PAYMENT_METHODS', 'ZENX_QUOTE_PAYMENT_FEE_METHODS',
       'ZENX_QUOTE_ITEMIZED_EMAIL', 'ZENX_QUOTE_ATTACH_QUOTE_PDF',
-      'ZENX_QUOTE_ATTACH_PAYMENT_FORMS', 'ZENX_QUOTE_TERMS'],
+      'ZENX_QUOTE_ATTACH_PAYMENT_FORMS', 'ZENX_QUOTE_DOC_LOGO',
+      'ZENX_QUOTE_DOC_ACCENT_COLOR', 'ZENX_QUOTE_TERMS'],
   'advanced' => []],
  ['id' => 'reminders', 'title' => '5. Reminders', 'open' => false,
   'help' => 'Auto / Manual / Off, the reminder schedule, expired notice, follow-up list and daily digest. Preview what would send, or run the check now, in the panel below the Save bar.',
@@ -1971,7 +1976,7 @@ zq_tax_controls($zqNewQuote, ZenxQuoteManager::totals($zqNewQuote, []), true); ?
 <?php } elseif ($action === 'email_preview' && $detail) { $q = $detail;
 $zqPreviewQuote = $q;
 $zqPreviewQuote['status'] = 'sent';
-[$zqSubject, $zqBody, $zqAttachments] = ZenxQuoteManager::sentQuoteEmail($zqPreviewQuote);
+[$zqSubject, $zqBody, $zqAttachments, $zqHtml] = ZenxQuoteManager::sentQuoteEmail($zqPreviewQuote);
 $zqEmailOk = (bool)filter_var(trim((string)$q['customer_email']), FILTER_VALIDATE_EMAIL); ?>
 <div class="card">
 <h2>Preview email — quote <?php echo zq_e($q['quote_number']); ?></h2>
@@ -1981,8 +1986,10 @@ will get<?php if ($zqAttachments !== []) { ?>, with
 <strong><?php echo zq_e(implode(', ', array_column($zqAttachments, 'name'))); ?></strong> attached<?php } ?>.</p>
 <?php if (!$zqEmailOk) { ?><p><strong>This quote has no valid customer email address — fix it on the quote before sending.</strong></p><?php } ?>
 <p><label>Subject</label><input type="text" class="form-control" readonly value="<?php echo zq_e($zqSubject); ?>"></p>
-<p><label>Email</label>
-<textarea class="form-control" rows="30" readonly><?php echo zq_e($zqBody); ?></textarea></p>
+<p><label>Email (branded HTML, exactly as the customer sees it)</label>
+<iframe title="Quote email preview" sandbox="" srcdoc="<?php echo zq_e($zqHtml); ?>" style="width:100%;height:640px;border:1px solid #cbd5e1;border-radius:8px;background:#fff"></iframe></p>
+<p><label>Plain-text part</label>
+<textarea class="form-control" rows="18" readonly><?php echo zq_e($zqBody); ?></textarea></p>
 <?php echo zen_draw_form('zq_email_preview', FILENAME_ZENX_QUOTES, 'action=send_preview&quote_id=' . (int)$q['quote_id'], 'post');
 echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']);
 echo zen_draw_hidden_field('quote_id', (int)$q['quote_id']); ?>
@@ -1995,7 +2002,7 @@ echo zen_draw_hidden_field('quote_id', (int)$q['quote_id']); ?>
 
 <?php } elseif ($action === 'payment_form' && $detail) { $q = $detail;
 $zqKind = (($_GET['kind'] ?? '') === 'credit_card') ? 'credit_card' : 'check';
-[$zqSubject, $zqBody, $zqFile] = ZenxQuoteManager::paymentFormEmail($q, $zqKind);
+[$zqSubject, $zqBody, $zqFile, $zqHtml] = ZenxQuoteManager::paymentFormEmail($q, $zqKind);
 $zqFormLabel = $zqKind === 'credit_card' ? 'Credit Card Authorization' : 'Check Authorization'; ?>
 <div class="card">
 <h2>Send <?php echo zq_e($zqFormLabel); ?> form — quote <?php echo zq_e($q['quote_number']); ?></h2>
@@ -2004,8 +2011,10 @@ $zqFormLabel = $zqKind === 'credit_card' ? 'Credit Card Authorization' : 'Check 
 will get, with <strong><?php echo zq_e($zqFile); ?></strong> attached
 (quote number and amount filled in; bank/card fields blank for the customer to complete and sign).</p>
 <p><label>Subject</label><input type="text" class="form-control" readonly value="<?php echo zq_e($zqSubject); ?>"></p>
-<p><label>Email</label>
-<textarea class="form-control" rows="22" readonly><?php echo zq_e($zqBody); ?></textarea></p>
+<p><label>Email (branded HTML, exactly as the customer sees it)</label>
+<iframe title="Payment form email preview" sandbox="" srcdoc="<?php echo zq_e($zqHtml); ?>" style="width:100%;height:560px;border:1px solid #cbd5e1;border-radius:8px;background:#fff"></iframe></p>
+<p><label>Plain-text part</label>
+<textarea class="form-control" rows="14" readonly><?php echo zq_e($zqBody); ?></textarea></p>
 <?php echo zen_draw_form('zq_payment_form', FILENAME_ZENX_QUOTES, 'action=payment_form_send&quote_id=' . (int)$q['quote_id'], 'post');
 echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']);
 echo zen_draw_hidden_field('quote_id', (int)$q['quote_id']);

@@ -4105,7 +4105,618 @@ class ZenxQuoteManager
         return html_entity_decode(self::viewUrl($quote), ENT_QUOTES, 'UTF-8');
     }
 
-    private static function sendMail(string $to, string $name, string $subject, string $body, string $fromName = '', array $attachments = []): bool
+    // -----------------------------------------------------------------
+    // Branded customer documents (v1.2.33)
+    // Quote email (HTML + plain), quote PDF, check/card authorization
+    // forms and reminder emails share one store-branded header: store
+    // name / address / phone on the left, the store logo on the right,
+    // and an accent colour (navy by default) for headings and the
+    // item-table header. Everything comes from store settings and
+    // constants (STORE_NAME, STORE_NAME_ADDRESS, the store phone,
+    // the template logo) plus two optional quote settings
+    // (Document Logo, Document Accent Colour) — nothing about any
+    // one store is hardcoded, and every document still renders
+    // cleanly when a shop has no logo file.
+    // -----------------------------------------------------------------
+
+    /** Accent colour for customer documents: [hex, r, g, b] (0-1). */
+    public static function docAccent(): array
+    {
+        $hex = trim(self::cfg('DOC_ACCENT_COLOR', ''));
+        if (!preg_match('/^#?[0-9a-fA-F]{6}$/', $hex)) $hex = '#1b3a5c';
+        if ($hex[0] !== '#') $hex = '#' . $hex;
+        return [strtolower($hex),
+            hexdec(substr($hex, 1, 2)) / 255,
+            hexdec(substr($hex, 3, 2)) / 255,
+            hexdec(substr($hex, 5, 2)) / 255];
+    }
+
+    /** Store phone from whichever constant the shop/template defines. */
+    public static function storePhone(): string
+    {
+        foreach (['STORE_TELEPHONE_CUSTSERVICE', 'STORE_TELEPHONE_CUST_SERVICE',
+                  'STORE_PHONE'] as $const) {
+            if (defined($const) && trim((string)constant($const)) !== '') {
+                return trim((string)constant($const));
+            }
+        }
+        return '';
+    }
+
+    /**
+     * [store name, address lines, phone] for document headers.
+     * STORE_NAME_ADDRESS usually repeats the store name (sometimes in
+     * slightly different words) and the phone as its own lines; those
+     * repeats are dropped so the name and phone print exactly once.
+     */
+    public static function storeHeader(): array
+    {
+        $name = defined('STORE_NAME')
+            ? self::cleanCustomerText(STORE_NAME) : 'Store';
+        $phone = self::storePhone();
+        $phoneDigits = preg_replace('/\D+/', '', $phone) ?? '';
+        $nameTokens = array_filter(preg_split('/[^a-z0-9]+/',
+            strtolower($name)) ?: []);
+        $address = defined('STORE_NAME_ADDRESS')
+            ? self::cleanCustomerText(STORE_NAME_ADDRESS, true) : '';
+        $lines = [];
+        foreach (preg_split('/\R/', $address) ?: [] as $line) {
+            $line = trim($line);
+            if ($line === '' || in_array($line, $lines, true)) continue;
+            $digits = preg_replace('/\D+/', '', $line) ?? '';
+            if ($phoneDigits !== '' && $digits === $phoneDigits) continue;
+            if (!preg_match('/\d/', $line)) {
+                $tokens = array_filter(preg_split('/[^a-z0-9]+/',
+                    strtolower($line)) ?: []);
+                if ($tokens !== []) {
+                    $shared = count(array_intersect($tokens, $nameTokens));
+                    if ($shared / count($tokens) >= 0.8) continue;
+                }
+            }
+            $lines[] = $line;
+        }
+        return [$name, $lines, $phone];
+    }
+
+    /** Catalog filesystem root ('' when unknown). */
+    private static function catalogRoot(): string
+    {
+        if (defined('DIR_FS_CATALOG') && (string)DIR_FS_CATALOG !== '') {
+            return rtrim((string)DIR_FS_CATALOG, '/') . '/';
+        }
+        return '';
+    }
+
+    /** Absolute catalog base URL with trailing slash ('' when unknown). */
+    private static function catalogBaseUrl(): string
+    {
+        if (!defined('HTTP_SERVER') || (string)HTTP_SERVER === '') return '';
+        $dir = defined('DIR_WS_CATALOG') ? (string)DIR_WS_CATALOG : '/';
+        return rtrim((string)HTTP_SERVER, '/') . '/'
+            . trim($dir, '/') . ($dir === '/' || trim($dir, '/') === '' ? '' : '/');
+    }
+
+    /**
+     * Store logo for documents: ['url' => absolute URL for email,
+     * 'path' => local file for PDF embedding]; either may be ''.
+     * Resolution order: the Document Logo setting (URL or catalog-
+     * relative path), then the zenX template logo constants, then
+     * the classic HEADER_LOGO_IMAGE, searched in the template image
+     * folders and the catalog images folder.
+     */
+    public static function docLogo(): array
+    {
+        $root = self::catalogRoot();
+        $base = self::catalogBaseUrl();
+        $fromPath = static function (string $path) use ($root, $base): array {
+            $rel = $root !== '' && strpos($path, $root) === 0
+                ? substr($path, strlen($root)) : '';
+            $url = ($base !== '' && $rel !== '')
+                ? $base . str_replace('%2F', '/',
+                    rawurlencode(str_replace('\\', '/', $rel))) : '';
+            return ['url' => $url, 'path' => $path];
+        };
+        $setting = trim(self::cfg('DOC_LOGO', ''));
+        if ($setting !== '') {
+            if (preg_match('#^https?://#i', $setting)) {
+                $path = '';
+                if ($base !== '' && $root !== ''
+                    && stripos($setting, $base) === 0) {
+                    $candidate = $root . rawurldecode(substr($setting, strlen($base)));
+                    if (is_file($candidate)) $path = $candidate;
+                }
+                return ['url' => $setting, 'path' => $path];
+            }
+            $rel = ltrim(str_replace('\\', '/', $setting), '/');
+            foreach ([$root . $rel, $root . 'images/' . $rel] as $candidate) {
+                if ($root !== '' && is_file($candidate)) return $fromPath($candidate);
+            }
+            return ['url' => $base !== '' ? $base . $rel : '', 'path' => ''];
+        }
+        $names = [];
+        foreach (['ZENX_TPL_LOGO_FILE', 'JNS_TPL_LOGO_FILE',
+                  'HEADER_LOGO_IMAGE', 'HEADER_LOGO_FILENAME'] as $const) {
+            if (defined($const) && trim((string)constant($const)) !== '') {
+                $names[] = trim((string)constant($const));
+            }
+        }
+        if ($root !== '') {
+            foreach ($names as $name) {
+                $name = ltrim(str_replace('\\', '/', $name), '/');
+                $candidates = [$root . 'images/' . $name, $root . $name];
+                foreach (glob($root . 'includes/templates/*/images/'
+                    . basename($name)) ?: [] as $found) {
+                    $candidates[] = $found;
+                }
+                foreach ($candidates as $candidate) {
+                    if (is_file($candidate)) return $fromPath($candidate);
+                }
+            }
+        }
+        return ['url' => '', 'path' => ''];
+    }
+
+    /** Product image URL per product id ('' when a line has none). */
+    private static function productImageUrls(array $items): array
+    {
+        $ids = [];
+        foreach ($items as $it) {
+            $pid = (int)($it['products_id'] ?? 0);
+            if ($pid > 0) $ids[$pid] = true;
+        }
+        $out = [];
+        if ($ids === [] || !defined('TABLE_PRODUCTS')) return $out;
+        $base = self::catalogBaseUrl();
+        if ($base === '') return $out;
+        $imgDir = defined('DIR_WS_IMAGES') ? trim((string)DIR_WS_IMAGES, '/') : 'images';
+        try {
+            $r = self::q("SELECT products_id, products_image FROM " . TABLE_PRODUCTS
+                . " WHERE products_id IN ("
+                . implode(',', array_map('intval', array_keys($ids))) . ")");
+            while (!$r->EOF) {
+                $image = trim((string)($r->fields['products_image'] ?? ''));
+                if ($image !== '') {
+                    $out[(int)$r->fields['products_id']] = preg_match('#^https?://#i', $image)
+                        ? $image
+                        : $base . $imgDir . '/' . str_replace('%2F', '/',
+                            rawurlencode(ltrim(str_replace('\\', '/', $image), '/')));
+                }
+                $r->MoveNext();
+            }
+        } catch (Throwable $e) {
+            return [];
+        }
+        return $out;
+    }
+
+    /**
+     * Branded HTML shell shared by the quote, reminder and payment
+     * form emails: header (name/address/phone left, logo right),
+     * accent bar, heading, body, sign-off footer. Inline styles
+     * only, table layout, so mail clients render it as sent.
+     */
+    public static function brandedEmailHtml(string $heading, string $bodyHtml,
+        string $signOff = ''): string
+    {
+        [$name, $addressLines, $phone] = self::storeHeader();
+        [$accent] = self::docAccent();
+        $logo = self::docLogo();
+        $left = '<div style="font-size:19px;font-weight:bold;color:' . $accent
+            . ';line-height:1.25">' . self::e($name) . '</div>';
+        foreach ($addressLines as $line) {
+            $left .= '<div style="font-size:13px;color:#444;line-height:1.45">'
+                . self::e($line) . '</div>';
+        }
+        if ($phone !== '') {
+            $left .= '<div style="font-size:13px;color:#444;line-height:1.45">'
+                . self::e($phone) . '</div>';
+        }
+        $right = $logo['url'] !== ''
+            ? '<img src="' . self::e($logo['url']) . '" alt="' . self::e($name)
+                . '" style="max-width:220px;max-height:64px;border:0;display:block">'
+            : '<div style="font-size:15px;font-weight:bold;color:' . $accent
+                . ';text-align:right">' . self::e($heading) . '</div>';
+        $footer = $signOff !== '' ? $signOff : $name;
+        return '<div style="font-family:Arial,Helvetica,sans-serif;color:#222;'
+            . 'max-width:680px;margin:0 auto;padding:8px">'
+            . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
+            . '<td style="vertical-align:top;padding-right:16px">' . $left . '</td>'
+            . '<td style="vertical-align:top;text-align:right" align="right">' . $right . '</td>'
+            . '</tr></table>'
+            . '<div style="height:4px;background:' . $accent . ';margin:14px 0 18px"></div>'
+            . '<h2 style="font-size:19px;color:' . $accent . ';margin:0 0 14px">'
+            . self::e($heading) . '</h2>'
+            . $bodyHtml
+            . '<p style="margin:22px 0 2px">Thank you,</p>'
+            . '<p style="margin:0;font-weight:bold">' . self::e($footer) . '</p>'
+            . ($phone !== '' && $footer === $name
+                ? '<p style="margin:2px 0 0;color:#444;font-size:13px">'
+                    . self::e($phone) . '</p>' : '')
+            . '</div>';
+    }
+
+    /** A paragraph of customer text as safe HTML (line breaks kept). */
+    private static function emailParagraph(string $text): string
+    {
+        $text = trim($text);
+        if ($text === '') return '';
+        return '<p style="margin:0 0 12px;line-height:1.55">'
+            . nl2br(self::e($text)) . '</p>';
+    }
+
+    /**
+     * Itemized quote table for the HTML email: image, qty, item,
+     * model, unit price, amount, then the totals / deposit /
+     * balance block. Mirrors quoteText() figures exactly (same
+     * totals(), same labels, staff notes already withheld by
+     * customerLineNote()); totals-only when itemized email is off.
+     */
+    public static function quoteItemsHtml(array $quote, bool $itemized = true): string
+    {
+        $items = self::items((int)$quote['quote_id']);
+        $t = self::totals($quote, $items);
+        [$accent] = self::docAccent();
+        $html = '';
+        if ($itemized) {
+            $images = self::productImageUrls($items);
+            $th = 'style="background:' . $accent . ';color:#fff;text-align:left;'
+                . 'padding:8px 10px;font-size:13px"';
+            $thR = 'style="background:' . $accent . ';color:#fff;text-align:right;'
+                . 'padding:8px 10px;font-size:13px"';
+            $html .= '<table role="presentation" width="100%" cellpadding="0" '
+                . 'cellspacing="0" style="border-collapse:collapse;margin:0 0 6px">'
+                . '<tr><th ' . $th . '></th><th ' . $thR . '>Qty</th>'
+                . '<th ' . $th . '>Item</th><th ' . $th . '>Model</th>'
+                . '<th ' . $thR . '>Unit price</th><th ' . $thR . '>Amount</th></tr>';
+            $row = 0;
+            foreach ($items as $it) {
+                $row++;
+                $bg = $row % 2 === 0 ? 'background:#f2f5f9;' : '';
+                $td = 'style="' . $bg . 'padding:8px 10px;font-size:14px;'
+                    . 'vertical-align:top;border-bottom:1px solid #dde3ea"';
+                $tdR = 'style="' . $bg . 'padding:8px 10px;font-size:14px;'
+                    . 'vertical-align:top;text-align:right;white-space:nowrap;'
+                    . 'border-bottom:1px solid #dde3ea"';
+                $basis = (string)($it['unit_basis'] ?? 'each');
+                $qtyText = self::qty($it['qty'])
+                    . ($basis === 'carton' ? ' cartons'
+                        : ($basis === 'sqft' ? ' sq ft' : ''));
+                $unitText = self::money((float)$it['unit_price'])
+                    . ($basis === 'carton' ? '/carton'
+                        : ($basis === 'sqft' ? '/sq ft' : ''));
+                $name = self::cleanCustomerText($it['products_name'] ?? '');
+                $model = self::cleanCustomerText($it['products_model'] ?? '');
+                if ($model !== '' && stripos($name, $model) !== false) $model = '';
+                $imgUrl = $images[(int)($it['products_id'] ?? 0)] ?? '';
+                $img = $imgUrl !== ''
+                    ? '<img src="' . self::e($imgUrl) . '" alt="" width="54" '
+                        . 'style="width:54px;height:54px;object-fit:cover;'
+                        . 'border:1px solid #dde3ea;border-radius:4px;display:block">'
+                    : '<div style="width:54px;height:54px;background:#eef1f5;'
+                        . 'border:1px solid #dde3ea;border-radius:4px"></div>';
+                $sub = '';
+                $ctx = self::areaContext($it);
+                if ($ctx !== '') {
+                    $sub .= '<div style="font-size:12px;color:#555;margin-top:3px">'
+                        . self::e($ctx) . '</div>';
+                }
+                $note = self::customerLineNote($it);
+                if ($note !== '') {
+                    $sub .= '<div style="font-size:12px;color:#555;margin-top:3px">'
+                        . self::e($note) . '</div>';
+                }
+                $html .= '<tr><td ' . $td . '>' . $img . '</td>'
+                    . '<td ' . $tdR . '>' . self::e($qtyText) . '</td>'
+                    . '<td ' . $td . '>' . self::e($name) . $sub . '</td>'
+                    . '<td ' . $td . '>' . self::e($model) . '</td>'
+                    . '<td ' . $tdR . '>' . self::e($unitText) . '</td>'
+                    . '<td ' . $tdR . '><strong>'
+                    . self::e(self::money((float)$it['qty'] * (float)$it['unit_price']))
+                    . '</strong></td></tr>';
+            }
+            $html .= '</table>';
+            $qtyTotals = self::quantityTotalsText($items);
+            if ($qtyTotals !== '') {
+                $html .= '<p style="margin:0 0 10px;font-size:13px;color:#444">'
+                    . self::e($qtyTotals) . '</p>';
+            }
+            $barrierText = self::barrierText($quote, $items);
+            if ($barrierText !== '') {
+                $html .= self::emailParagraph($barrierText);
+            }
+        }
+        $rows = [];
+        $rows[] = ['Subtotal', self::money($t['subtotal']), false];
+        if ($t['discount'] > 0) {
+            $rows[] = [self::discountLabel($t), '-' . self::money($t['discount']), false];
+        }
+        $fulfillment = self::normalizeFulfillment($quote['fulfillment'] ?? '');
+        if ($fulfillment !== 'either') {
+            $detail = self::fulfillmentDetail($quote);
+            $rows[] = ['Fulfillment: ' . self::fulfillmentLabel($quote)
+                . ($detail !== '' ? ' — ' . self::cleanCustomerText($detail) : ''), '', false];
+        }
+        $carrier = trim((string)($quote['shipping_carrier'] ?? ''));
+        $rows[] = [self::shippingLabel($quote)
+            . (($fulfillment === 'ship_parcel' || $fulfillment === 'ship_freight')
+                && $carrier !== '' ? ' (' . self::cleanCustomerText($carrier) . ')' : ''),
+            self::money($t['shipping']), false];
+        $rows[] = [self::taxBasisLabel($t),
+            self::money($t['tax']) . (!empty($t['tax_exempt']) ? ' (exempt)' : ''), false];
+        $rows[] = [$t['fee_percent'] > 0
+            ? 'Total before payment-method service fee' : 'Total',
+            self::money($t['total']), true];
+        if (!($t['fee_percent'] > 0 && $t['payment_method'] === '')) {
+            $rows[] = [$t['terms_label'], self::money($t['due_now']), true];
+        }
+        if ($t['balance'] > 0) {
+            $rows[] = [$t['balance_label'], self::money($t['balance']), true];
+        }
+        if ($t['fee_percent'] > 0) {
+            [$feeLabels, $freeLabels] = self::paymentFeeMethodLabels();
+            $pct = self::qty($t['fee_percent']) . '%';
+            if ($t['payment_method'] !== '' && $t['fee_applies']) {
+                $rows[] = ['Paying by: ' . $t['payment_label']
+                    . ' — service fee (' . $pct . ')'
+                    . ($t['balance'] > 0 ? ' on the amount due now' : ''),
+                    self::money($t['fee_due']), false];
+                $rows[] = ['Due now including service fee',
+                    self::money($t['due_now_with_fee']), true];
+            } elseif ($t['payment_method'] !== '') {
+                $rows[] = ['Paying by: ' . $t['payment_label'] . ' (no service fee)', '', false];
+                $rows[] = ['Paying by ' . implode(' or ', $feeLabels)
+                    . ' adds a ' . $pct . ' service fee on the amount due now',
+                    self::money($t['fee_due']), false];
+            } else {
+                $rows[] = ['Payment method: not chosen yet — you will choose it '
+                    . 'on the quote page before accepting.', '', false];
+                $rows[] = [$t['terms_label'] . ' by ' . implode(', ', $freeLabels)
+                    . ' (no service fee)', self::money($t['due_now']), true];
+                $rows[] = [$t['terms_label'] . ' by ' . implode(' or ', $feeLabels)
+                    . ' (includes ' . $pct . ' service fee of '
+                    . self::money($t['fee_due']) . ')',
+                    self::money($t['due_now_with_fee']), true];
+            }
+        }
+        $html .= '<table role="presentation" width="100%" cellpadding="0" '
+            . 'cellspacing="0" style="border-collapse:collapse;margin:4px 0 14px">';
+        foreach ($rows as [$label, $amount, $bold]) {
+            $style = 'padding:5px 10px;font-size:14px;'
+                . ($bold ? 'font-weight:bold;color:' . $accent . ';'
+                    . 'border-top:2px solid ' . $accent . ';' : '');
+            $html .= '<tr><td style="' . $style . '">' . self::e($label) . '</td>'
+                . '<td style="' . $style . 'text-align:right;white-space:nowrap">'
+                . self::e($amount) . '</td></tr>';
+        }
+        $html .= '</table>';
+        return $html;
+    }
+
+    /**
+     * The payment choices as HTML, mirroring paymentChoicesText()
+     * wording and totals (the plain-text part keeps that builder).
+     */
+    public static function paymentChoicesHtml(array $quote,
+        string $formState = 'ask'): string
+    {
+        $t = self::totals($quote, self::items((int)$quote['quote_id']));
+        $methods = self::paymentMethods();
+        [$accent] = self::docAccent();
+        $feePct = $t['fee_percent'] > 0 ? self::qty($t['fee_percent']) . '%' : '';
+        $due = $t['terms_label'];
+        $html = '<h3 style="font-size:16px;color:' . $accent
+            . ';margin:18px 0 10px">How to pay — take your pick</h3>';
+        if ($t['payment_method'] !== '') {
+            $html .= self::emailParagraph('You picked ' . $t['payment_label']
+                . ' — you can still choose a different way below before you accept.');
+        } elseif ($feePct !== '') {
+            $html .= self::emailParagraph('You have not chosen how to pay yet, '
+                . 'and you do not have to pay by card. The first two ways have '
+                . 'NO service fee:');
+        }
+        $choices = [];
+        if (isset($methods['check'])) {
+            $body = $formState === 'attached'
+                ? 'The Check Authorization form is ATTACHED to this email '
+                    . '(the Credit Card Authorization form is attached too, in '
+                    . 'case you prefer that way). Print the check form, fill it '
+                    . 'out and sign it, and attach a voided check.'
+                : ($formState === 'sent_before'
+                    ? 'Use the Check Authorization form attached to your quote '
+                        . 'email (reply and we will resend it if you need another '
+                        . 'copy). Print it, fill it out and sign it, and attach a '
+                        . 'voided check.'
+                    : 'Reply to this email or call us and we will send you the '
+                        . 'Check Authorization form to print, fill out and sign, '
+                        . 'with a voided check attached.');
+            $body .= ' For your security, please do not send the completed form '
+                . 'or your bank information by regular email — call us and we '
+                . 'will arrange a secure way to get it to us. Your order is '
+                . 'held until the check funds clear, then we release it.';
+            $choices[] = ['Pay by CHECK — ' . $due . ': ' . self::money($t['due_now'])
+                . ($feePct !== '' ? ' (NO service fee — paying by check '
+                    . 'eliminates the ' . $feePct . ' fee and saves you '
+                    . self::money($t['fee_due']) . ')' : ' (no service fee)'), $body];
+        }
+        if (isset($methods['zelle'])) {
+            $zelle = self::zellePayTo();
+            $body = $zelle !== ''
+                ? 'Send it to ' . $zelle . ' and put quote '
+                    . $quote['quote_number'] . ' in the memo so we can match it '
+                    . 'to your quote. Please note: many banks set a daily Zelle '
+                    . 'limit, so a large payment may need to be split over more '
+                    . 'than one day — if your bank will not let the full amount '
+                    . 'go at once, paying by check (option 1) avoids the limit. '
+                    . 'We release your order once the full amount has arrived '
+                    . 'in our account.'
+                : 'Reply to this email or call us for the Zelle pay-to, and put '
+                    . 'quote ' . $quote['quote_number'] . ' in the memo. We '
+                    . 'release your order once the full amount has arrived in '
+                    . 'our account.';
+            $choices[] = ['Pay by ZELLE — ' . $due . ': '
+                . self::money($t['due_now']) . ' (NO service fee)', $body];
+        }
+        [$feeLabels] = self::paymentFeeMethodLabels();
+        if ($feeLabels !== []) {
+            $choices[] = ['Pay ONLINE by ' . implode(' or ', $feeLabels)
+                . ' — ' . $due . ': ' . self::money($t['due_now_with_fee'])
+                . ($feePct !== '' ? ' (includes the ' . $feePct
+                    . ' service fee of ' . self::money($t['fee_due']) . ')' : ''),
+                'Use your quote / pay link below, choose '
+                    . implode(' or ', $feeLabels) . ', and accept. Nothing is '
+                    . 'charged until you finish checkout.'];
+        }
+        $html .= '<ol style="margin:0 0 6px;padding-left:22px">';
+        foreach ($choices as [$title, $body]) {
+            $html .= '<li style="margin:0 0 12px;line-height:1.55">'
+                . '<strong>' . self::e($title) . '</strong>'
+                . '<div style="color:#333">' . self::e($body) . '</div></li>';
+        }
+        $html .= '</ol>';
+        $otherFree = [];
+        foreach ($methods as $key => $label) {
+            if ($key === 'check' || $key === 'zelle') continue;
+            if (!self::paymentFeeApplies($key)) $otherFree[] = $label;
+        }
+        if ($otherFree !== []) {
+            $html .= self::emailParagraph('Also no service fee at '
+                . self::money($t['due_now']) . ': ' . implode(', ', $otherFree)
+                . ' — choose on the quote page or call us.');
+        }
+        if ($t['balance'] > 0) {
+            $html .= self::emailParagraph($t['balance_label'] . ': '
+                . self::money($t['balance'])
+                . ($feePct !== '' ? ' (plus the ' . $feePct . ' service fee only '
+                    . 'if that balance is paid by '
+                    . implode(' or ', $feeLabels) . ')' : '') . '.');
+        }
+        return $html;
+    }
+
+    /** Pay-link button + plain URL for the HTML email. */
+    private static function payLinkHtml(array $quote): string
+    {
+        [$accent] = self::docAccent();
+        $url = self::plainUrl($quote);
+        return '<p style="margin:16px 0 8px"><a href="' . self::e($url) . '" '
+            . 'style="display:inline-block;background:' . $accent . ';color:#fff;'
+            . 'text-decoration:none;font-weight:bold;padding:12px 22px;'
+            . 'border-radius:6px">View your quote / pay online</a></p>'
+            . '<p style="margin:0 0 12px;font-size:13px;color:#444">'
+            . 'Accept, decline, or ask a question — no login needed:<br>'
+            . '<a href="' . self::e($url) . '">' . self::e($url) . '</a></p>';
+    }
+
+    /**
+     * Logo as embeddable JPEG for PDFs: [bytes, width, height] or
+     * null. GD flattens transparency onto white and converts
+     * PNG/GIF; a JPEG logo embeds as-is when GD is unavailable.
+     */
+    private static function pdfLogoJpeg(): ?array
+    {
+        $path = self::docLogo()['path'];
+        if ($path === '' || !is_file($path)) return null;
+        $info = @getimagesize($path);
+        if ($info === false) return null;
+        if (function_exists('imagecreatefromstring')) {
+            $src = @imagecreatefromstring((string)file_get_contents($path));
+            if ($src !== false) {
+                $w = imagesx($src);
+                $h = imagesy($src);
+                $scale = min(1.0, 640 / max(1, $w));
+                $nw = max(1, (int)round($w * $scale));
+                $nh = max(1, (int)round($h * $scale));
+                $dst = imagecreatetruecolor($nw, $nh);
+                $white = imagecolorallocate($dst, 255, 255, 255);
+                imagefill($dst, 0, 0, $white);
+                imagecopyresampled($dst, $src, 0, 0, 0, 0, $nw, $nh, $w, $h);
+                ob_start();
+                imagejpeg($dst, null, 88);
+                $bytes = (string)ob_get_clean();
+                imagedestroy($src);
+                imagedestroy($dst);
+                if ($bytes !== '') return [$bytes, $nw, $nh];
+            }
+        }
+        if (($info[2] ?? 0) === IMAGETYPE_JPEG) {
+            return [(string)file_get_contents($path), (int)$info[0], (int)$info[1]];
+        }
+        return null;
+    }
+
+    /**
+     * Branded PDF header commands shared by the quote PDF and the
+     * payment forms: name/address/phone left, logo right (document
+     * title + right lines under it, or top-right when no logo),
+     * accent bar. Returns [commands, yBelowBar, logoJpeg|null];
+     * commands reference the logo as /Im1 when one is returned.
+     */
+    private static function pdfHeaderCommands(string $docTitle,
+        array $rightLines): array
+    {
+        [$name, $addressLines, $phone] = self::storeHeader();
+        [, $ar, $ag, $ab] = self::docAccent();
+        $accent = round($ar, 3) . ' ' . round($ag, 3) . ' ' . round($ab, 3);
+        $esc = static function (string $s): string {
+            $s = str_replace(["\u2014", "\u2013", "\u2022", "\u2019", "\u201c", "\u201d"],
+                ['-', '-', '-', "'", '"', '"'], $s);
+            $s = iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s);
+            return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], (string)$s);
+        };
+        $width = static function (string $s, float $size, bool $bold = false): float {
+            return strlen(iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s) ?: $s)
+                * $size * ($bold ? 0.56 : 0.52);
+        };
+        $cmds = [];
+        $text = static function (float $x, float $y, float $size, bool $bold,
+            string $str, string $color = '0 0 0') use (&$cmds, $esc) {
+            $cmds[] = $color . ' rg BT /' . ($bold ? 'F2' : 'F1') . ' ' . $size
+                . ' Tf ' . round($x, 1) . ' ' . round($y, 1) . ' Td ('
+                . $esc($str) . ') Tj ET 0 0 0 rg';
+        };
+        $right = static function (float $y, float $size, bool $bold, string $str,
+            string $color = '0 0 0') use ($text, $width) {
+            $text(564 - $width($str, $size, $bold), $y, $size, $bold, $str, $color);
+        };
+        $text(48, 748, 15, true, $name, $accent);
+        $y = 731;
+        foreach ($addressLines as $line) {
+            $text(48, $y, 9.5, false, $line);
+            $y -= 12;
+        }
+        if ($phone !== '') {
+            $text(48, $y, 9.5, false, $phone);
+            $y -= 12;
+        }
+        $logo = self::pdfLogoJpeg();
+        $rightY = 748;
+        if ($logo !== null) {
+            [, $lw, $lh] = $logo;
+            $boxW = 176.0;
+            $boxH = 56.0;
+            $scale = min($boxW / max(1, $lw), $boxH / max(1, $lh));
+            $dw = $lw * $scale;
+            $dh = $lh * $scale;
+            $cmds[] = 'q ' . round($dw, 1) . ' 0 0 ' . round($dh, 1) . ' '
+                . round(564 - $dw, 1) . ' ' . round(764 - $dh, 1)
+                . ' cm /Im1 Do Q';
+            $rightY = 764 - $dh - 16;
+        }
+        if ($docTitle !== '') {
+            $right($rightY, $logo !== null ? 13 : 16, true, $docTitle, $accent);
+            $rightY -= 15;
+        }
+        foreach ($rightLines as $i => $line) {
+            $right($rightY, 9.5, $i === 0, (string)$line);
+            $rightY -= 12;
+        }
+        $barY = min($y, $rightY) - 2;
+        $cmds[] = $accent . ' rg 48 ' . round($barY, 1)
+            . ' 516 3 re f 0 0 0 rg';
+        return [$cmds, $barY - 20, $logo];
+    }
+
+    private static function sendMail(string $to, string $name, string $subject, string $body, string $fromName = '', array $attachments = [], string $html = ''): bool
     {
         if ($to === '' || !filter_var($to, FILTER_VALIDATE_EMAIL)) return false;
         $from = defined('EMAIL_FROM') ? (string)EMAIL_FROM
@@ -4113,9 +4724,10 @@ class ZenxQuoteManager
         $store = $fromName !== '' ? $fromName
             : (defined('STORE_NAME') ? (string)STORE_NAME : 'Store');
         if (function_exists('zen_mail')) {
-            if ($attachments !== []) {
+            if ($attachments !== [] || $html !== '') {
                 $sent = zen_mail($name !== '' ? $name : $to, $to, $subject, $body, $store, $from,
-                    ['EMAIL_MESSAGE_HTML' => '<p>' . nl2br(htmlspecialchars($body, ENT_QUOTES, 'UTF-8')) . '</p>'],
+                    ['EMAIL_MESSAGE_HTML' => $html !== '' ? $html
+                        : '<p>' . nl2br(htmlspecialchars($body, ENT_QUOTES, 'UTF-8')) . '</p>'],
                     'zenx_quote', $attachments, $store, $from);
             } else {
                 $sent = zen_mail($name !== '' ? $name : $to, $to, $subject, $body, $store, $from, [], 'zenx_quote');
@@ -4438,7 +5050,51 @@ class ZenxQuoteManager
         $lines[] = '';
         $lines[] = 'Thank you,';
         $lines[] = $fromName;
-        return [$subject, implode("\n", $lines)];
+        // Branded HTML part (v1.2.33): same words and figures, with
+        // the itemized table, payment choices and pay-link button.
+        $hello = 'Hello ' . ($quote['customer_name'] !== ''
+            ? self::cleanCustomerText($quote['customer_name']) : 'there') . ',';
+        if ($kind === 'expired') {
+            $bodyHtml = self::emailParagraph($hello)
+                . self::emailParagraph('Just a friendly note: your quote '
+                    . $quote['quote_number']
+                    . ($expText !== '' ? ' expired on ' . $expText : ' has expired')
+                    . '. Here is what was quoted:')
+                . self::quoteItemsHtml($quote, self::itemizedEmail())
+                . self::emailParagraph('Prices and availability can change, so '
+                    . 'please reply to this email or give us a call and we will '
+                    . 'happily refresh the quote for you.')
+                . self::emailParagraph('You can still view the quote here:')
+                . self::payLinkHtml($quote);
+        } else {
+            $untilText = '';
+            if ($until === 0) $untilText = ' — it expires today';
+            elseif ($until === 1) $untilText = ' — it expires tomorrow';
+            elseif ($until !== null && $until > 1) {
+                $untilText = ' — that is ' . $until . ' days from now';
+            }
+            $bodyHtml = self::emailParagraph($hello)
+                . self::emailParagraph('Just checking in on your quote '
+                    . $quote['quote_number'] . '.'
+                    . ($expText !== '' ? ' It is valid until ' . $expText
+                        . $untilText . '.' : ''))
+                . self::quoteItemsHtml($quote, self::itemizedEmail());
+            $zqMessage = self::customerMessageText($quote);
+            if ($zqMessage !== '') $bodyHtml .= self::emailParagraph($zqMessage);
+            $bodyHtml .= self::paymentChoicesHtml($quote, 'sent_before')
+                . self::payLinkHtml($quote);
+        }
+        if ($terms !== '' && $kind !== 'expired') {
+            $bodyHtml .= self::emailParagraph(self::cleanCustomerText($terms, true));
+        }
+        if ($contact !== []) {
+            $bodyHtml .= self::emailParagraph('Questions? Just reply to this '
+                . 'email, or ' . implode(' / ', $contact) . '.');
+        }
+        $heading = ($kind === 'expired' ? 'Quote expired — we can refresh it'
+            : 'Friendly reminder') . ' — quote ' . $quote['quote_number'];
+        return [$subject, implode("\n", $lines),
+            self::brandedEmailHtml($heading, $bodyHtml, $fromName)];
     }
 
     /** Itemized lines in the sent quote email? (default on) */
@@ -4518,22 +5174,47 @@ class ZenxQuoteManager
                     'mime_type' => 'application/pdf'];
             }
         }
-        return [$subject, implode("\n", $lines), $attachments];
+        // Branded HTML part (v1.2.33): itemized table with product
+        // images, totals/deposit/balance, payment choices, pay link.
+        $bodyHtml = self::emailParagraph('Hello '
+                . ($quote['customer_name'] !== ''
+                    ? self::cleanCustomerText($quote['customer_name']) : 'there') . ',')
+            . self::emailParagraph('Your quote ' . $quote['quote_number'] . ' is ready:'
+                . (self::attachQuotePdf()
+                    ? ' The itemized quote is attached as a PDF ('
+                        . self::quotePdfFilename($quote) . ')'
+                        . (self::itemizedEmail() ? ' and listed below.' : '.')
+                    : ''))
+            . self::quoteItemsHtml($quote, self::itemizedEmail());
+        if ($message !== '') $bodyHtml .= self::emailParagraph($message);
+        if ($exp !== '' && $exp !== '0000-00-00') {
+            $bodyHtml .= self::emailParagraph('This quote is valid until '
+                . date('F j, Y', strtotime($exp)) . '.');
+        }
+        $bodyHtml .= self::paymentChoicesHtml($quote,
+                self::attachPaymentForms() ? 'attached' : 'ask')
+            . self::payLinkHtml($quote);
+        if ($terms !== '') {
+            $bodyHtml .= self::emailParagraph(self::cleanCustomerText($terms, true));
+        }
+        $html = self::brandedEmailHtml('Quote ' . $quote['quote_number'],
+            $bodyHtml);
+        return [$subject, implode("\n", $lines), $attachments, $html];
     }
 
     public static function emailCustomer(array $quote, string $kind, string $note = '', bool $force = false): bool
     {
         if (!$force && self::cfg('EMAIL_CUSTOMER', 'true') !== 'true') return false;
-        if ($kind === 'sent') {
-            [$subject, $body, $attachments] = self::sentQuoteEmail($quote);
-            return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
-                $subject, $body, '', $attachments);
-        }
         if ($kind === 'reminder' || $kind === 'expired') {
-            [$subject, $body] = self::reminderEmailText($quote, $kind);
+            [$subject, $body, $html] = self::reminderEmailText($quote, $kind);
             $fromName = trim(self::cfg('REMINDER_FROM_NAME', ''));
             return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
-                $subject, $body, $fromName);
+                $subject, $body, $fromName, [], $html);
+        }
+        if ($kind === 'sent') {
+            [$subject, $body, $attachments, $html] = self::sentQuoteEmail($quote);
+            return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'],
+                $subject, $body, '', $attachments, $html);
         }
         $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
         $subject = $store . ' quote ' . $quote['quote_number'] . ' — ' . self::statusLabel((string)$quote['status']);
@@ -4548,25 +5229,6 @@ class ZenxQuoteManager
                 $lines[] = '';
             }
             $lines[] = 'You can view it any time here:';
-        } elseif ($kind === 'sent') {
-            $lines[] = 'Your quote '
-                . $quote['quote_number'] . ' is ready:';
-            $lines[] = '';
-            $lines[] = self::quoteText($quote);
-            if (trim((string)$quote['customer_message']) !== '') {
-                $lines[] = '';
-                $lines[] = (string)$quote['customer_message'];
-            }
-            $exp = trim((string)($quote['expiry_date'] ?? ''));
-            if ($exp !== '' && $exp !== '0000-00-00') {
-                $lines[] = '';
-                $lines[] = 'This quote is valid until ' . date('F j, Y', strtotime($exp)) . '.';
-            }
-            $lines[] = '';
-            $lines[] = self::paymentChoicesText($quote,
-                self::attachPaymentForms() ? 'attached' : 'ask');
-            $lines[] = '';
-            $lines[] = 'Your quote / pay link (accept, decline, or ask a question — no login needed):';
         } else {
             $lines[] = 'Your quote ' . $quote['quote_number'] . ' is now: ' . self::statusLabel((string)$quote['status']) . '.';
             if ((int)$quote['orders_id'] > 0) $lines[] = 'Order number: #' . (int)$quote['orders_id'];
@@ -4575,26 +5237,276 @@ class ZenxQuoteManager
         }
         if ($note !== '' && $kind === 'status') { $lines[] = ''; $lines[] = $note; }
         $lines[] = self::plainUrl($quote);
-        $terms = trim(self::cfg('TERMS', ''));
-        if ($terms !== '' && $kind === 'sent') {
-            $lines[] = '';
-            $lines[] = $terms;
-        }
         $lines[] = '';
         $lines[] = 'Thank you,';
         $lines[] = $store;
-        $attachments = [];
-        if ($kind === 'sent' && self::attachPaymentForms()) {
-            foreach (['check', 'credit_card'] as $formKind) {
-                $attachments[] = ['raw_data' => self::paymentFormPdf($quote, $formKind),
-                    'name' => ($formKind === 'check' ? 'check' : 'credit-card')
-                        . '-authorization-quote-'
-                        . preg_replace('/[^A-Za-z0-9-]+/', '-', (string)$quote['quote_number']) . '.pdf',
-                    'mime_type' => 'application/pdf'];
+        return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'], $subject, implode("\n", $lines));
+    }
+
+    // -----------------------------------------------------------------
+    // Payment authorization forms (v1.2.18)
+    // Staff send a quote-specific check or credit-card authorization
+    // form from quote detail: preview first, confirm, then email with
+    // the PDF attached. The email always lays out the customer's
+    // choices with clear totals: the attached form, Zelle (no fee,
+    // when a Zelle pay-to is configured), or the quote pay link by
+    // card/PayPal (service fee included in that total). No bank or
+    // card numbers are collected online or stored.
+    // -----------------------------------------------------------------
+
+    /**
+     * [subject, body, attachment filename] for a payment-form email.
+     * $kind: check | credit_card. Preview and send share this text so
+     * what staff proof is exactly what the customer gets.
+     */
+    public static function paymentFormEmail(array $quote, string $kind, string $note = ''): array
+    {
+        $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Our store';
+        $t = self::totals($quote, self::items((int)$quote['quote_id']));
+        $feePct = $t['fee_percent'] > 0 ? self::qty($t['fee_percent']) . '%' : '';
+        $dueLabel = $t['terms_label'];
+        $isCheck = $kind !== 'credit_card';
+        $formName = $isCheck ? 'Check Authorization' : 'Credit Card Authorization';
+        $subject = 'Quote ' . $quote['quote_number'] . ' — '
+            . ($isCheck && $feePct !== ''
+                ? 'pay by check and save the ' . $feePct . ' service fee'
+                : 'payment form attached');
+        $lines = ['Hello ' . ($quote['customer_name'] !== '' ? $quote['customer_name'] : 'there') . ',', ''];
+        $lines[] = 'Following up on quote ' . $quote['quote_number'] . ' from ' . rtrim($store, '.') . '.';
+        $lines[] = 'You have a choice of how to pay — here are the totals for each way:';
+        $barrierText = self::barrierText($quote);
+        if ($barrierText !== '') { $lines[] = ''; $lines[] = $barrierText; }
+        $lines[] = '';
+        if ($isCheck) {
+            $lines[] = '1. Pay by check — ' . $dueLabel . ': ' . self::money($t['due_now'])
+                . ($feePct !== '' ? ' (no service fee — you save ' . self::money($t['fee_due']) . ')' : '');
+            $lines[] = '   The ' . $formName . ' form is attached. Print it, fill it out and sign it,'
+                . ' and attach a voided check. For your security, please do not send the completed'
+                . ' form or your bank information by regular email — call us and we will arrange a'
+                . ' secure way to get it to us. Your order is held until the check funds clear,'
+                . ' then we release it.';
+        } else {
+            $lines[] = '1. Pay by credit card using the attached form — ' . $dueLabel . ': '
+                . self::money($t['due_now_with_fee'])
+                . ($feePct !== '' ? ' (includes the ' . $feePct . ' service fee of '
+                    . self::money($t['fee_due']) . ')' : '');
+            $lines[] = '   The ' . $formName . ' form is attached. Print it, fill it out and sign it.'
+                . ' For your security, please do not send the completed form or your card number'
+                . ' by regular email — call us and we will arrange a secure way to get it to us.';
+        }
+        $n = 2;
+        $zelle = self::zellePayTo();
+        if ($zelle !== '') {
+            $lines[] = '';
+            $lines[] = $n++ . '. Pay by Zelle — ' . $dueLabel . ': ' . self::money($t['due_now'])
+                . ' (no service fee)';
+            $lines[] = '   Send it to ' . $zelle . ' and put quote ' . $quote['quote_number']
+                . ' in the memo so we can match it to your quote. Please note: many banks set a'
+                . ' daily Zelle limit, so a large payment may need to be split over more than one'
+                . ' day — if your bank will not let the full amount go at once, paying by check'
+                . ' (option 1) avoids the limit. We release your order once the full amount has'
+                . ' arrived in our account.';
+        }
+        $lines[] = '';
+        $lines[] = $n . '. Pay online by card or PayPal — ' . $dueLabel . ': '
+            . self::money($t['due_now_with_fee'])
+            . ($feePct !== '' ? ' (includes the ' . $feePct . ' service fee of '
+                . self::money($t['fee_due']) . ')' : '');
+        $lines[] = '   Use your quote link, choose Credit card or PayPal, and accept:';
+        $lines[] = '   ' . self::plainUrl($quote);
+        if ($t['balance'] > 0) {
+            $lines[] = '';
+            $lines[] = $t['balance_label'] . ': ' . self::money($t['balance'])
+                . ($feePct !== '' ? ' (plus the ' . $feePct
+                    . ' service fee if that balance is paid by card or PayPal)' : '') . '.';
+        }
+        if (trim($note) !== '') { $lines[] = ''; $lines[] = trim($note); }
+        $lines[] = '';
+        $lines[] = 'Any questions, just reply to this email or call us.';
+        $lines[] = '';
+        $lines[] = 'Thank you,';
+        $lines[] = $store;
+        $address = defined('STORE_NAME_ADDRESS') ? trim((string)STORE_NAME_ADDRESS) : '';
+        if ($address !== '') $lines[] = $address;
+        foreach (['STORE_TELEPHONE_CUSTSERVICE', 'STORE_TELEPHONE_CUST_SERVICE', 'STORE_PHONE'] as $const) {
+            if (defined($const) && trim((string)constant($const)) !== '') {
+                $lines[] = trim((string)constant($const));
+                break;
             }
         }
-        return self::sendMail((string)$quote['customer_email'], (string)$quote['customer_name'], $subject, implode("\n", $lines), '', $attachments);
+        $file = ($isCheck ? 'check' : 'credit-card') . '-authorization-quote-'
+            . preg_replace('/[^A-Za-z0-9-]+/', '-', (string)$quote['quote_number']) . '.pdf';
+        // Branded HTML part (v1.2.33): same choices and totals.
+        $bodyHtml = self::emailParagraph('Hello '
+                . ($quote['customer_name'] !== ''
+                    ? self::cleanCustomerText($quote['customer_name']) : 'there') . ',')
+            . self::emailParagraph('Following up on quote '
+                . $quote['quote_number'] . ' from ' . rtrim($store, '.')
+                . '. You have a choice of how to pay — here are the totals '
+                . 'for each way:');
+        if ($barrierText !== '') $bodyHtml .= self::emailParagraph($barrierText);
+        $bodyHtml .= self::paymentChoicesHtml($quote, 'attached')
+            . self::payLinkHtml($quote);
+        if (trim($note) !== '') {
+            $bodyHtml .= self::emailParagraph(self::cleanCustomerText($note, true));
+        }
+        $bodyHtml .= self::emailParagraph('Any questions, just reply to '
+            . 'this email or call us.');
+        $html = self::brandedEmailHtml($formName . ' — quote '
+            . $quote['quote_number'], $bodyHtml);
+        return [$subject, implode("\n", $lines), $file, $html];
     }
+
+    /** One-page quote-specific authorization form PDF (check or card). */
+    public static function paymentFormPdf(array $quote, string $kind): string
+    {
+        $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Store';
+        $t = self::totals($quote, self::items((int)$quote['quote_id']));
+        $isCheck = $kind !== 'credit_card';
+        $amount = self::money($isCheck ? $t['due_now'] : $t['due_now_with_fee']);
+        $title = $isCheck ? 'CHECK AUTHORIZATION' : 'CREDIT CARD AUTHORIZATION';
+        $cmds = [];
+        $text = static function ($x, $y, $size, $bold, $str) use (&$cmds) {
+            $str = str_replace(["\u2014", "\u2013", "\u2022", "\u2019"],
+                ['-', '-', '-', "'"], (string)$str);
+            $str = str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'],
+                iconv('UTF-8', 'Windows-1252//TRANSLIT', $str) ?: $str);
+            $cmds[] = 'BT /' . ($bold ? 'F2' : 'F1') . ' ' . $size
+                . ' Tf ' . $x . ' ' . $y . ' Td (' . $str . ') Tj ET';
+        };
+        $line = static function ($x1, $y, $x2) use (&$cmds) {
+            $cmds[] = '0.6 w ' . $x1 . ' ' . $y . ' m ' . $x2 . ' ' . $y . ' l S';
+        };
+        $wrap = static function ($str, $width) {
+            return explode("\n", wordwrap((string)$str, $width, "\n", false));
+        };
+        [$headerCmds, $y, $logo] = self::pdfHeaderCommands($title,
+            ['Quote ' . (string)$quote['quote_number']]);
+        $cmds = array_merge($cmds, $headerCmds);
+        $y -= 4;
+        $intro = $isCheck
+            ? 'I authorize ' . $store . ' to debit my bank account for the quote below. '
+              . 'I have attached a voided check. I understand the order is held until the funds clear.'
+            : 'I authorize ' . $store . ' to charge my credit card for the quote below.';
+        foreach ($wrap($intro, 92) as $l) { $text(48, $y, 10.5, false, $l); $y -= 14; }
+        $y -= 10;
+        $fields = [
+            ['Customer / business name', (string)$quote['customer_name']],
+            ['Email', (string)$quote['customer_email']],
+            ['Phone', (string)($quote['customer_phone'] ?? '')],
+            ['Quote number', (string)$quote['quote_number']],
+            ['Amount authorized', $amount . '  (' . $t['terms_label'] . ')'],
+        ];
+        if ($t['balance'] > 0) {
+            $fields[] = [$t['balance_label'], self::money($t['balance'])];
+        }
+        if (!$isCheck && $t['fee_percent'] > 0) {
+            $fields[] = ['Includes service fee', self::qty($t['fee_percent']) . '% = '
+                . self::money($t['fee_due'])];
+        }
+        [, $ar, $ag, $ab] = self::docAccent();
+        $accentCmd = round($ar, 3) . ' ' . round($ag, 3) . ' ' . round($ab, 3) . ' rg';
+        foreach ($fields as [$label, $value]) {
+            $cmds[] = $accentCmd;
+            $text(48, $y, 9, true, $label);
+            $cmds[] = '0 0 0 rg';
+            $text(220, $y, 10.5, false, $value);
+            $line(216, $y - 3, 564);
+            $y -= 26;
+        }
+        $y -= 6;
+        if ($isCheck) {
+            $blank = ['Bank name', 'Name on account', 'Routing number', 'Account number',
+                'Check number (from voided check)'];
+        } else {
+            $blank = ['Name on card', 'Card number', 'Expiration (MM/YY)', 'Security code',
+                'Billing ZIP'];
+        }
+        foreach ($blank as $label) {
+            $cmds[] = $accentCmd;
+            $text(48, $y, 9, true, $label);
+            $cmds[] = '0 0 0 rg';
+            $line(216, $y - 3, 564);
+            $y -= 26;
+        }
+        $y -= 14;
+        $text(48, $y, 9, true, 'Signature'); $line(216, $y - 3, 420);
+        $text(436, $y, 9, true, 'Date'); $line(466, $y - 3, 564);
+        $y -= 34;
+        $warn = 'For your security, do not return this completed form by regular email. '
+            . 'Call the store and we will arrange a secure way to send it'
+            . ($isCheck ? ' with your voided check.' : '.');
+        foreach ($wrap($warn, 92) as $l) { $text(48, $y, 9.5, true, $l); $y -= 13; }
+        $stream = implode("\n", $cmds);
+        $objs = [];
+        $objs[] = '<< /Type /Catalog /Pages 2 0 R >>';
+        $objs[] = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
+        $objs[] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
+            . '/Resources << /Font << /F1 4 0 R /F2 5 0 R >> '
+            . ($logo !== null ? '/XObject << /Im1 7 0 R >> ' : '')
+            . '>> /Contents 6 0 R >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
+        $objs[] = '<< /Length ' . strlen($stream) . " >>\nstream\n" . $stream . "\nendstream";
+        if ($logo !== null) {
+            $objs[] = '<< /Type /XObject /Subtype /Image /Width ' . $logo[1]
+                . ' /Height ' . $logo[2]
+                . ' /ColorSpace /DeviceRGB /BitsPerComponent 8 '
+                . '/Filter /DCTDecode /Length ' . strlen($logo[0])
+                . " >>\nstream\n" . $logo[0] . "\nendstream";
+        }
+        $pdf = "%PDF-1.4\n";
+        $offsets = [];
+        foreach ($objs as $i => $obj) {
+            $offsets[] = strlen($pdf);
+            $pdf .= ($i + 1) . " 0 obj\n" . $obj . "\nendobj\n";
+        }
+        $xref = strlen($pdf);
+        $pdf .= 'xref' . "\n0 " . (count($objs) + 1) . "\n0000000000 65535 f \n";
+        foreach ($offsets as $off) $pdf .= sprintf("%010d 00000 n \n", $off);
+        $pdf .= 'trailer << /Size ' . (count($objs) + 1) . ' /Root 1 0 R >>'
+            . "\nstartxref\n" . $xref . "\n%%EOF";
+        return $pdf;
+    }
+
+    /**
+     * Email the payment form (PDF attached) after staff preview/confirm.
+     * Returns [sent, message]. Logged in the quote timeline.
+     */
+    public static function sendPaymentForm(int $quoteId, string $kind, string $note = '', int $adminId = 0): array
+    {
+        $quote = self::getQuote($quoteId);
+        if (!$quote) return [false, 'Quote not found'];
+        $to = trim((string)$quote['customer_email']);
+        if (!filter_var($to, FILTER_VALIDATE_EMAIL)) {
+            return [false, 'This quote has no valid customer email address.'];
+        }
+        if (self::items($quoteId) === []) return [false, 'Add at least one line first.'];
+        [$subject, $body, $file, $html] = self::paymentFormEmail($quote, $kind, $note);
+        $pdf = self::paymentFormPdf($quote, $kind);
+        $from = defined('EMAIL_FROM') && trim((string)EMAIL_FROM) !== ''
+            ? (string)EMAIL_FROM
+            : (defined('STORE_OWNER_EMAIL_ADDRESS') ? (string)STORE_OWNER_EMAIL_ADDRESS : '');
+        $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Store';
+        $sent = false;
+        if (function_exists('zen_mail')) {
+            $result = zen_mail((string)$quote['customer_name'], $to, $subject, $body,
+                $store, $from,
+                ['EMAIL_MESSAGE_HTML' => $html],
+                'zenx_quote',
+                [['raw_data' => $pdf, 'name' => $file, 'mime_type' => 'application/pdf']],
+                $store, $from);
+            $sent = ($result === '' || $result === true);
+        }
+        $label = $kind === 'credit_card' ? 'Credit Card Authorization' : 'Check Authorization';
+        self::addHistory($quoteId, (string)$quote['status'],
+            $label . ' form email ' . ($sent ? 'sent to ' . $to : 'FAILED to send to ' . $to)
+            . ' (attachment ' . $file . ').', $adminId, $sent);
+        return [$sent, $sent
+            ? $label . ' form emailed to ' . $to . ' with ' . $file . ' attached.'
+            : 'The form email failed to send — check the store mail settings and try again.'];
+    }
+
     public static function emailAdmin(array $quote, string $kind, string $note = ''): void
     {
         if (self::cfg('EMAIL_ADMIN', 'true') !== 'true') return;
@@ -5240,7 +6152,6 @@ class ZenxQuoteManager
         }
         return ['checkout', ''];
     }
-
     /** Product (with options) => quantity for what is in the cart now. */
     public static function cartSnapshot(): array
     {
@@ -5330,24 +6241,6 @@ class ZenxQuoteManager
             $title .= ' (' . $carrier . ')';
         }
         return ['id' => 'zenxquote_delivery', 'title' => $title, 'cost' => $amount];
-    }
-
-    /** Core shipping-quote array containing only the quoted method. */
-    public static function checkoutShippingQuote(): ?array
-    {
-        $selected = self::checkoutShippingSelection();
-        if ($selected === null) return null;
-        $method = substr($selected['id'], strlen('zenxquote_'));
-        return [
-            'id' => 'zenxquote',
-            'module' => 'Shipping',
-            'methods' => [[
-                'id' => $method,
-                'title' => $selected['title'],
-                'cost' => $selected['cost'],
-            ]],
-            'tax' => 0,
-        ];
     }
 
     /** Create a real order at exact quoted prices (free-text quotes / admin). */
@@ -5495,7 +6388,12 @@ class ZenxQuoteManager
             'state' => (string)($address['state'] ?? ''),
             'zip' => (string)($address['zip'] ?? ''),
             'country' => $r->EOF ? '' : (string)$r->fields['countries_name'],
-            'format' => $r->EOF ? 1 : (int)$r->fields['address_format_id'],
+            // Defensive: a country row with a missing/zero address
+            // format must never write format 0 onto the order (the
+            // address then renders blank in admin/invoices); fall
+            // back to the stock default format instead.
+            'format' => (!$r->EOF && (int)$r->fields['address_format_id'] > 0)
+                ? (int)$r->fields['address_format_id'] : 1,
         ];
     }
 
@@ -5681,6 +6579,8 @@ class ZenxQuoteManager
         $page = 0;
         $y = 0.0;
         $esc = static function (string $s): string {
+            $s = str_replace(["\u2014", "\u2013", "\u2022", "\u2019", "\u201c", "\u201d"],
+                ['-', '-', '-', "'", '"', '"'], $s);
             $s = iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s);
             return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], (string)$s);
         };
@@ -5706,24 +6606,16 @@ class ZenxQuoteManager
             if ($str === '') return [];
             return explode("\n", wordwrap($str, max(8, $chars), "\n", false));
         };
-        $header = function (bool $first) use (&$y, $text, $right, $rule, $store, $quote) {
-            $text(48, 748, 16, true, $store);
-            $right(564, 748, 16, true, 'QUOTE');
-            $y = 730;
-            $address = defined('STORE_NAME_ADDRESS')
-                ? self::cleanCustomerText(STORE_NAME_ADDRESS, true) : '';
-            foreach (explode("\n", $address) as $line) {
-                if (trim($line) === '' || trim($line) === $store) continue;
-                $text(48, $y, 9, false, trim($line));
-                $y -= 11;
-            }
-            $right(564, 730, 10, true, (string)$quote['quote_number']);
+        $logo = null;
+        $header = function (bool $first) use (&$y, &$pages, &$page, &$logo, $text, $right, $quote) {
+            $rightLines = [(string)$quote['quote_number']];
             $exp = trim((string)($quote['expiry_date'] ?? ''));
             if ($exp !== '' && $exp !== '0000-00-00') {
-                $right(564, 717, 9, false, 'Valid until: ' . date('F j, Y', strtotime($exp)));
+                $rightLines[] = 'Valid until: ' . date('F j, Y', strtotime($exp));
             }
+            [$headerCmds, $y, $logo] = self::pdfHeaderCommands('QUOTE', $rightLines);
+            foreach ($headerCmds as $cmd) $pages[$page][] = $cmd;
             if ($first) {
-                $y = min($y, 700);
                 $text(48, $y, 10, true, 'Customer');
                 $y -= 13;
                 $text(48, $y, 10, false, self::cleanCustomerText($quote['customer_name'] ?? ''));
@@ -5732,18 +6624,21 @@ class ZenxQuoteManager
                     . (!empty($quote['customer_phone'])
                         ? '  ' . self::cleanCustomerText($quote['customer_phone']) : ''));
                 if ($contact !== '') { $text(48, $y, 9, false, $contact); $y -= 12; }
-                $y -= 4;
-            } else {
-                $y = min($y - 4, 700);
+                $y -= 6;
             }
-            $rule($y); $y -= 16;
-            $text(48, $y, 9, true, 'Item');
+            // Navy (accent) item-table header band, white labels.
+            [, $ar, $ag, $ab] = self::docAccent();
+            $accent = round($ar, 3) . ' ' . round($ag, 3) . ' ' . round($ab, 3);
+            $pages[$page][] = $accent . ' rg 48 ' . round($y - 5, 1)
+                . ' 516 19 re f 0 0 0 rg';
+            $pages[$page][] = '1 1 1 rg';
+            $text(56, $y, 9, true, 'Item');
             $text(318, $y, 9, true, 'Model');
             $right(430, $y, 9, true, 'Qty');
             $right(500, $y, 9, true, 'Unit price');
-            $right(564, $y, 9, true, 'Amount');
-            $y -= 6;
-            $rule($y); $y -= 15;
+            $right(556, $y, 9, true, 'Amount');
+            $pages[$page][] = '0 0 0 rg';
+            $y -= 21;
         };
         $newPage = function () use (&$pages, &$page, $header) {
             $pages[] = [];
@@ -5767,12 +6662,18 @@ class ZenxQuoteManager
             $rowLines = max(count($nameLines), count($modelLines), 1) + count($subLines);
             $rowHeight = $rowLines * 11 + 5;
             if ($y - $rowHeight < 70) $newPage();
+            $rowIndex = ($rowIndex ?? 0) + 1;
+            if ($rowIndex % 2 === 0) {
+                $pages[$page][] = '0.949 0.961 0.976 rg 48 '
+                    . round($y - $rowHeight + 13, 1) . ' 516 '
+                    . round($rowHeight, 1) . ' re f 0 0 0 rg';
+            }
             $rowY = $y;
             foreach ($nameLines as $i => $line) $text(48, $rowY - $i * 11, 9.5, false, $line);
             foreach ($modelLines as $i => $line) $text(318, $rowY - $i * 11, 8.5, false, $line);
             $right(430, $rowY, 9.5, false, $qtyText);
             $right(500, $rowY, 9.5, false, $unitText);
-            $right(564, $rowY, 9.5, false,
+            $right(556, $rowY, 9.5, true,
                 self::money((float)$it['qty'] * (float)$it['unit_price']));
             $subY = $rowY - max(count($nameLines), count($modelLines), 1) * 11;
             foreach ($subLines as $line) {
@@ -5829,7 +6730,10 @@ class ZenxQuoteManager
         $totalRow(self::taxBasisLabel($t), self::money($t['tax'])
             . (!empty($t['tax_exempt']) ? ' (exempt)' : ''));
         $y -= 2;
-        $pages[$page][] = '0.8 w 300 ' . round($y, 1) . ' m 564 ' . round($y, 1) . ' l S';
+        [, $ar, $ag, $ab] = self::docAccent();
+        $pages[$page][] = round($ar, 3) . ' ' . round($ag, 3) . ' '
+            . round($ab, 3) . ' RG 1.4 w 300 ' . round($y, 1)
+            . ' m 564 ' . round($y, 1) . ' l S 0 0 0 RG';
         $y -= 17;
         $totalRow($t['fee_percent'] > 0 ? 'Total before payment-method service fee' : 'Total',
             self::money($t['total']), true, 11.5);
@@ -5877,20 +6781,30 @@ class ZenxQuoteManager
                 . $esc((string)$quote['quote_number']) . ' — page '
                 . ($i + 1) . ' of ' . $pageCount . ') Tj ET';
         }
-        // Objects: 1 catalog, 2 pages, 3/4 fonts, then page+content pairs.
+        // Objects: 1 catalog, 2 pages, 3/4 fonts, optional 5 logo
+        // image, then page+content pairs.
         $objs = [];
+        $firstPageId = $logo !== null ? 6 : 5;
         $kids = [];
-        for ($i = 0; $i < $pageCount; $i++) $kids[] = (5 + $i * 2) . ' 0 R';
+        for ($i = 0; $i < $pageCount; $i++) $kids[] = ($firstPageId + $i * 2) . ' 0 R';
         $objs[] = '<< /Type /Catalog /Pages 2 0 R >>';
         $objs[] = '<< /Type /Pages /Kids [' . implode(' ', $kids) . '] /Count ' . $pageCount . ' >>';
         $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
         $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
+        if ($logo !== null) {
+            $objs[] = '<< /Type /XObject /Subtype /Image /Width ' . $logo[1]
+                . ' /Height ' . $logo[2]
+                . ' /ColorSpace /DeviceRGB /BitsPerComponent 8 '
+                . '/Filter /DCTDecode /Length ' . strlen($logo[0])
+                . " >>\nstream\n" . $logo[0] . "\nendstream";
+        }
         foreach ($pages as $cmds) {
             $stream = implode("\n", $cmds);
             $contentId = count($objs) + 2;
             $objs[] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
-                . '/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents '
-                . $contentId . ' 0 R >>';
+                . '/Resources << /Font << /F1 3 0 R /F2 4 0 R >> '
+                . ($logo !== null ? '/XObject << /Im1 5 0 R >> ' : '')
+                . '>> /Contents ' . $contentId . ' 0 R >>';
             $objs[] = '<< /Length ' . strlen($stream) . " >>\nstream\n" . $stream . "\nendstream";
         }
         $pdf = "%PDF-1.4\n";
