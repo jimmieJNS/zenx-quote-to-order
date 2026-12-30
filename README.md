@@ -655,6 +655,19 @@ hide the question entirely. Saved forms add the built-in question in
 the Form builder (Ask: product add-ons seeds unsaved forms and the
 Flooring preset). Installer adds three settings; no database change.
 
+## v1.2.32 (2026-12-30)
+
+- Paid quote checkout now guarantees the order carries the quoted
+  lines: if the payment path created the order without
+  orders_products rows, the missing lines (with chosen options) are
+  inserted when the order is linked to its quote. Normal checkout
+  lines are left exactly as core wrote them.
+- Quote conversion and paid checkout copy catalog product weight
+  onto order lines and set the order weight.
+- Pickup at a named place (e.g. a vendor branch) now reads
+  "Pickup at {place}" at checkout and on the order, instead of a
+  generic "Pickup at store".
+
 ## v1.2.31 (2026-12-30)
 
 - New setting **Checkout Module For Each Payment Choice** replaces the

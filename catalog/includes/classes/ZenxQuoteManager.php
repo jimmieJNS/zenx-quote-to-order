@@ -2198,7 +2198,7 @@ class ZenxQuoteManager
     public static function fulfillmentDetail(array $quote): string
     {
         $field = self::normalizeFulfillment($quote['fulfillment'] ?? '');
-        if ($field === 'vendor_pickup') {
+        if ($field === 'vendor_pickup' || $field === 'pickup') {
             return trim((string)($quote['fulfillment_location'] ?? ''));
         }
         if ($field === 'ship_parcel' || $field === 'ship_freight') {
@@ -5312,8 +5312,11 @@ class ZenxQuoteManager
         if ($fulfillment === 'pickup' || $fulfillment === 'vendor_pickup') {
             $title = $types[$fulfillment] ?? 'Store Pickup';
             $location = trim((string)($session['fulfillment_location'] ?? ''));
-            if ($fulfillment === 'vendor_pickup' && $location !== '') {
-                $title .= ' — ' . $location;
+            if ($location !== '') {
+                // Pickup at a named place (e.g. a vendor branch) is
+                // not "Pickup at store": name the place so the order
+                // and staff work plan read it right.
+                $title = 'Pickup at ' . $location;
             }
             return ['id' => 'zenxquote_pickup', 'title' => $title, 'cost' => $amount];
         }
@@ -5388,6 +5391,7 @@ class ZenxQuoteManager
             $set[] = $who . '_address_format_id = ' . (int)$address['format'];
         }
         $db->Execute("UPDATE " . TABLE_ORDERS . " SET " . implode(', ', $set) . " WHERE orders_id = " . $orderId);
+        $orderWeight = 0.0;
         foreach ($items as $it) {
             // Order/stock units mirror normal checkout (v1.2.20):
             // carton lines priced per sq ft order as total coverage
@@ -5402,9 +5406,11 @@ class ZenxQuoteManager
                 $orderQty = round((float)$it['qty'] * (float)$it['coverage_sqft'], 2);
                 $orderPrice = round((float)$it['unit_price'] / (float)$it['coverage_sqft'], 4);
             }
+            $unitWeight = self::catalogWeight((int)$it['products_id']);
+            $orderWeight += $orderQty * $unitWeight;
             $db->Execute("INSERT INTO " . TABLE_ORDERS_PRODUCTS
                 . " (orders_id, products_id, products_model, products_name, products_price, final_price,"
-                . " products_tax, products_quantity, products_prid) VALUES ("
+                . " products_tax, products_quantity, products_prid, products_weight) VALUES ("
                 . $orderId . "," . (int)$it['products_id'] . ",'" . zen_db_input((string)$it['products_model']) . "','"
                 . zen_db_input((string)$it['products_name']) . "'," . $orderPrice . ","
                 . $orderPrice . ","
@@ -5412,7 +5418,7 @@ class ZenxQuoteManager
                     && !$t['tax_override'] && self::itemTaxable($it))
                     ? $t['tax_rate'] : 0)
                 . "," . $orderQty . ",'"
-                . (int)$it['products_id'] . "')");
+                . (int)$it['products_id'] . "'," . $unitWeight . ")");
             self::addOrderAttributes($orderId, (int)$db->Insert_ID(), $it);
             // Stock deduction, same rule as core checkout: only when
             // STOCK_LIMITED is on; sold-out handling mirrors core.
@@ -5432,6 +5438,8 @@ class ZenxQuoteManager
                 }
             }
         }
+        $db->Execute("UPDATE " . TABLE_ORDERS . " SET order_weight = "
+            . round($orderWeight, 4) . " WHERE orders_id = " . $orderId);
         $totals = [
             ['Sub-Total:', $t['subtotal'], 'ot_subtotal', 100],
         ];
@@ -5539,6 +5547,72 @@ class ZenxQuoteManager
         return $r->EOF ? self::newOrderStatus() : (int)$r->fields['orders_status'];
     }
 
+
+
+    /** Catalog unit weight for a quoted line (0 when unknown). */
+    private static function catalogWeight(int $productsId): float
+    {
+        if ($productsId <= 0) return 0.0;
+        $r = self::q("SELECT products_weight FROM " . TABLE_PRODUCTS
+            . " WHERE products_id = " . $productsId . " LIMIT 1");
+        return $r->EOF ? 0.0 : (float)$r->fields['products_weight'];
+    }
+
+    /**
+     * Guarantee the paid checkout order carries the quoted lines.
+     * Some payment paths create the order and totals without writing
+     * orders_products rows (order 22864, PayPal, 2026-12-30), which
+     * leaves staff an order with no items. Insert any quoted line
+     * missing from the order, mirroring convert-without-checkout
+     * quantities/prices and copying chosen options. Lines already
+     * present (normal checkout) are left exactly as core wrote them.
+     */
+    public static function ensureCheckoutOrderProducts(int $orderId, array $quote): int
+    {
+        global $db;
+        if ($orderId <= 0) return 0;
+        $items = self::items((int)$quote['quote_id']);
+        if ($items === []) return 0;
+        $existing = [];
+        $r = self::q("SELECT products_id, COUNT(*) AS c FROM " . TABLE_ORDERS_PRODUCTS
+            . " WHERE orders_id = " . $orderId . " GROUP BY products_id");
+        while (!$r->EOF) {
+            $existing[(int)$r->fields['products_id']] = (int)$r->fields['c'];
+            $r->MoveNext();
+        }
+        $t = self::totals($quote, $items);
+        $inserted = 0;
+        foreach ($items as $it) {
+            $pid = (int)$it['products_id'];
+            if (($existing[$pid] ?? 0) > 0) {
+                $existing[$pid]--;
+                continue;
+            }
+            $orderQty = (float)$it['qty'];
+            $orderPrice = (float)$it['unit_price'];
+            if (($it['unit_basis'] ?? 'each') === 'carton'
+                && (float)($it['coverage_sqft'] ?? 0) > 0
+                && self::cfg('AREA_PRICE_BASIS', 'per_sqft') !== 'per_carton') {
+                $orderQty = round((float)$it['qty'] * (float)$it['coverage_sqft'], 2);
+                $orderPrice = round((float)$it['unit_price'] / (float)$it['coverage_sqft'], 4);
+            }
+            $db->Execute("INSERT INTO " . TABLE_ORDERS_PRODUCTS
+                . " (orders_id, products_id, products_model, products_name, products_price, final_price,"
+                . " products_tax, products_quantity, products_prid, products_weight) VALUES ("
+                . $orderId . "," . $pid . ",'" . zen_db_input((string)$it['products_model']) . "','"
+                . zen_db_input((string)$it['products_name']) . "'," . $orderPrice . ","
+                . $orderPrice . ","
+                . (($t['tax_mode'] === 'auto' && !$t['tax_exempt']
+                    && !$t['tax_override'] && self::itemTaxable($it))
+                    ? $t['tax_rate'] : 0)
+                . "," . $orderQty . ",'"
+                . $pid . "'," . self::catalogWeight($pid) . ")");
+            self::addOrderAttributes($orderId, (int)$db->Insert_ID(), $it);
+            $inserted++;
+        }
+        return $inserted;
+    }
+
     /** After normal checkout creates an order for an accepted quote. */
     public static function linkCheckoutOrder(int $orderId): void
     {
@@ -5547,6 +5621,28 @@ class ZenxQuoteManager
         $quoteId = (int)$_SESSION['zenx_quote_checkout']['quote_id'];
         $quote = self::getQuote($quoteId);
         if (!$quote || (int)$quote['orders_id'] > 0) { unset($_SESSION['zenx_quote_checkout']); return; }
+        self::ensureCheckoutOrderProducts($orderId, $quote);
+        $db->Execute("UPDATE " . TABLE_ORDERS . " o SET o.order_weight ="
+            . " (SELECT COALESCE(SUM(op.products_quantity"
+            . " * COALESCE(op.products_weight, 0)), 0)"
+            . " FROM " . TABLE_ORDERS_PRODUCTS . " op"
+            . " WHERE op.orders_id = o.orders_id)"
+            . " WHERE o.orders_id = " . $orderId
+            . " AND (o.order_weight IS NULL OR o.order_weight = 0)");
+        // Name the pickup place on the order itself when the quote
+        // has one, instead of a generic "Pickup at store".
+        $pickupLocation = trim(html_entity_decode(
+            (string)($quote['fulfillment_location'] ?? ''), ENT_QUOTES, 'UTF-8'));
+        $fulfillment = self::normalizeFulfillment($quote['fulfillment'] ?? '');
+        if ($pickupLocation !== ''
+            && ($fulfillment === 'pickup' || $fulfillment === 'vendor_pickup')) {
+            $db->Execute("UPDATE " . TABLE_ORDERS
+                . " SET shipping_method = '" . zen_db_input('Pickup at ' . $pickupLocation) . "'"
+                . " WHERE orders_id = " . $orderId);
+            $db->Execute("UPDATE " . TABLE_ORDERS_TOTAL
+                . " SET title = '" . zen_db_input('Pickup at ' . $pickupLocation) . "'"
+                . " WHERE orders_id = " . $orderId . " AND class = 'ot_shipping'");
+        }
         $db->Execute("UPDATE " . self::quotesTable() . " SET orders_id = " . $orderId
             . " WHERE quote_id = " . $quoteId);
         $db->Execute("INSERT INTO " . TABLE_ORDERS_STATUS_HISTORY

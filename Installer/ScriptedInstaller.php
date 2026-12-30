@@ -5,7 +5,7 @@ if (!defined('IS_ADMIN_FLAG')) {
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
 /**
- * zenX Quote-to-Order & Pay Link installer (v1.2.31).
+ * zenX Quote-to-Order & Pay Link installer (v1.2.32).
  * Creates quote tables, Configuration > zenX Quote-to-Order settings,
  * the Customers > zenX Quotes admin page, and enables the quote
  * order-total adjustment and session-guarded quote shipping
