@@ -629,6 +629,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'ZENX_QUOTE_PAYMENT_FEE_METHODS',
             'ZENX_QUOTE_REMINDER_MODE', 'ZENX_QUOTE_REMINDER_DAYS',
             'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE', 'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS',
+            'ZENX_QUOTE_REMINDER_RECENTLY_EXPIRED_DAYS', 'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE_WINDOW_DAYS',
+            'ZENX_QUOTE_REPORT_AGING_DAYS', 'ZENX_QUOTE_PALLET_RIDER_MAX_LB',
+            'ZENX_QUOTE_TRANSITION_CATEGORY_WORD',
             'ZENX_QUOTE_REMINDER_DIGEST', 'ZENX_QUOTE_REMINDER_DIGEST_EMAIL',
             'ZENX_QUOTE_REMINDER_FROM_NAME', 'ZENX_QUOTE_TERMS', 'ZENX_QUOTE_EMAIL_CUSTOMER', 'ZENX_QUOTE_ITEMIZED_EMAIL', 'ZENX_QUOTE_ATTACH_QUOTE_PDF', 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS', 'ZENX_QUOTE_DOC_LOGO', 'ZENX_QUOTE_DOC_ACCENT_COLOR',
             'ZENX_QUOTE_EMAIL_ADMIN', 'ZENX_QUOTE_ADMIN_EMAIL', 'ZENX_QUOTE_AREA_ENABLED',
@@ -927,8 +930,9 @@ foreach (['accepted', 'converted'] as $s) {
     $report['won_value'] += $report['by_status'][$s]['v'] ?? 0;
 }
 $report['win_rate'] = $sentCount > 0 ? round($wonCount * 100 / $sentCount, 1) : 0;
+$reportAgingDays = max(0, min(365, (int)ZenxQuoteManager::cfg('REPORT_AGING_DAYS', '3')));
 $r = $db->Execute("SELECT COUNT(*) AS c FROM " . ZenxQuoteManager::quotesTable()
-    . " WHERE status IN ('new','draft') AND date_added < DATE_SUB(NOW(), INTERVAL 3 DAY)");
+    . " WHERE status IN ('new','draft') AND date_added < DATE_SUB(NOW(), INTERVAL " . $reportAgingDays . " DAY)");
 $report['aging'] = $r->EOF ? 0 : (int)$r->fields['c'];
 $report['followup'] = count(ZenxQuoteManager::followUpQuotes());
 $r = $db->Execute("SELECT products_name, products_model, COUNT(*) AS c, COALESCE(SUM(qty),0) AS q FROM "
@@ -1396,11 +1400,11 @@ $fields = [
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_SIZE' => ['Ask: size / area (length x width, sq ft, waste)', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_CURRENT_FLOOR' => ['Ask: current floor', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_INSTALL' => ['Ask: installation vs materials only', 'bool'],
- 'ZENX_QUOTE_INSTALL_SERVICE_AREA' => ['Installation service area — ZIPs, ZIP prefixes (346*) and/or towns, comma separated (blank = installation offered everywhere)', 'area'],
+ 'ZENX_QUOTE_INSTALL_SERVICE_AREA' => ['Installation service area — ZIPs, ZIP prefixes (123*) and/or towns, comma separated (blank = installation offered everywhere)', 'area'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_STAIRS' => ['Ask: stairs + step count', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_TRANSITIONS' => ['Ask: transitions / moldings', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_ADDONS' => ['Ask: product add-ons (seeds unsaved forms / Flooring preset)', 'bool'],
- 'ZENX_QUOTE_ADDON_QUESTIONS' => ['Product add-on questions — one per line: category IDs | question | summary label | excluded names (e.g. 17 | Do you need thinset quoted? | Thinset)', 'area'],
+ 'ZENX_QUOTE_ADDON_QUESTIONS' => ['Product add-on questions — one per line: category IDs | question | summary label | excluded names (e.g. 101 | Do you need the matching accessory quoted? | Accessory)', 'area'],
  'ZENX_QUOTE_QUESTIONNAIRE_ASK_FULFILLMENT' => ['Ask: how do you want to get it? (pickup / delivery / ship / not sure)', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_DELIVERY_OFFERED' => ['Offer the delivery-to-job-site choice (off = always ship freight)', 'bool'],
  'ZENX_QUOTE_QUESTIONNAIRE_FULFILLMENT_LABEL' => ['Fulfillment question label', 'text'],
@@ -1429,6 +1433,11 @@ $fields = [
  'ZENX_QUOTE_REMINDER_DAYS' => ['Expiry reminder schedule, days before expiry (comma list, e.g. 3,1; blank/0 = none)', 'text'],
  'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE' => ['Expired notice email once after expiry (Auto mode)', 'bool'],
  'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS' => ['Needs follow-up after (days since sent, no answer)', 'text'],
+ 'ZENX_QUOTE_REMINDER_RECENTLY_EXPIRED_DAYS' => ['Recently expired stays on follow-up list (days)', 'text'],
+ 'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE_WINDOW_DAYS' => ['Expired notice window (days after expiry)', 'text'],
+ 'ZENX_QUOTE_REPORT_AGING_DAYS' => ['Report: new/draft older than (days)', 'text'],
+ 'ZENX_QUOTE_PALLET_RIDER_MAX_LB' => ['Pallet rider: light lines under (lb) ride the main pallet', 'text'],
+ 'ZENX_QUOTE_TRANSITION_CATEGORY_WORD' => ['Transition auto-match category word', 'text'],
  'ZENX_QUOTE_REMINDER_DIGEST' => ['Daily follow-up digest email (Auto mode, only when list not empty)', 'bool'],
  'ZENX_QUOTE_REMINDER_DIGEST_EMAIL' => ['Digest email (blank = admin notification email / store owner)', 'text'],
  'ZENX_QUOTE_REMINDER_FROM_NAME' => ['Reminder from / sign-off name (blank = store name)', 'text'],
@@ -1442,22 +1451,22 @@ $fields = [
  'ZENX_QUOTE_EMAIL_ADMIN' => ['Email admin on quote activity', 'bool'],
  'ZENX_QUOTE_ADMIN_EMAIL' => ['Admin notification email (blank = store owner)', 'text'],
  'ZENX_QUOTE_AREA_ENABLED' => ['Area (square foot) quoting', 'bool'],
- 'ZENX_QUOTE_AREA_CATEGORIES' => ['Area category IDs (e.g. Flooring; blank = off)', 'text'],
+ 'ZENX_QUOTE_AREA_CATEGORIES' => ['Area category IDs (blank = off)', 'text'],
  'ZENX_QUOTE_AREA_WASTE_PERCENT' => ['Area waste % default', 'text'],
  'ZENX_QUOTE_AREA_PRICE_BASIS' => ['Area catalog price basis', 'basis'],
  'ZENX_QUOTE_FULFILLMENT_TYPES' => ['Admin fulfillment types (key|Label, comma separated; blank = Pickup at store, Local delivery, Ship parcel, Ship freight, Vendor pickup, Installation job site)', 'area'],
  'ZENX_QUOTE_RATING_ENABLED' => ['Live parcel/freight rating panel (needs zenX Elite Shipper)', 'bool'],
- 'ZENX_QUOTE_RATING_DEFAULT_STATE' => ['Shop tax / home state (e.g. FL — destination state itself comes from the customer ZIP)', 'text'],
+ 'ZENX_QUOTE_RATING_DEFAULT_STATE' => ['Shop tax / home state (your state code — destination state itself comes from the customer ZIP)', 'text'],
  'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS' => ['Vendor pickup locations (one per line, offered as suggestions)', 'area'],
  'ZENX_QUOTE_BARRIER_ENABLED' => ['Vapor barrier choice on quotes (add / already have / opt out / wood-other)', 'bool'],
- 'ZENX_QUOTE_BARRIER_LABEL' => ['Vapor barrier label (e.g. Visqueen (6-mil vapor barrier))', 'text'],
+ 'ZENX_QUOTE_BARRIER_LABEL' => ['Vapor barrier label', 'text'],
  'ZENX_QUOTE_BARRIER_PRODUCT_ID' => ['Vapor barrier product ID (blank = use model)', 'text'],
  'ZENX_QUOTE_BARRIER_PRODUCT_MODEL' => ['Vapor barrier product model', 'text'],
  'ZENX_QUOTE_BARRIER_COVERAGE_SQFT' => ['Vapor barrier coverage, sq ft per roll (blank = from product)', 'text'],
- 'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES' => ['Vapor barrier trigger category IDs — trees (e.g. residential LVP, laminate)', 'text'],
+ 'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES' => ['Vapor barrier trigger category IDs — trees', 'text'],
  'ZENX_QUOTE_BARRIER_EXCLUDE_CATEGORY_NAMES' => ['Vapor barrier excluded category names (e.g. Moldings,Glue Down)', 'text'],
  'ZENX_QUOTE_BARRIER_PRODUCT_IDS' => ['Product IDs that count as a barrier already on a quote', 'text'],
- 'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES' => ['High-moisture install states, stronger wording (e.g. FL)', 'text'],
+ 'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES' => ['High-moisture install states, stronger wording (state codes)', 'text'],
  'ZENX_QUOTE_BARRIER_REQUIRE_CHOICE' => ['Require vapor barrier choice before accept/pay', 'bool'],
 ];
 $selects = [
@@ -1530,6 +1539,11 @@ $zqDefaults = [
  'ZENX_QUOTE_REMINDER_DAYS' => '3,1',
  'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE' => 'Yes',
  'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS' => '3',
+ 'ZENX_QUOTE_REMINDER_RECENTLY_EXPIRED_DAYS' => '30',
+ 'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE_WINDOW_DAYS' => '7',
+ 'ZENX_QUOTE_REPORT_AGING_DAYS' => '3',
+ 'ZENX_QUOTE_PALLET_RIDER_MAX_LB' => '150',
+ 'ZENX_QUOTE_TRANSITION_CATEGORY_WORD' => 'molding',
  'ZENX_QUOTE_REMINDER_DIGEST' => 'Yes',
  'ZENX_QUOTE_REMINDER_DIGEST_EMAIL' => 'blank (admin notification email, else store owner)',
  'ZENX_QUOTE_REMINDER_FROM_NAME' => 'blank (store name)',
@@ -1548,7 +1562,7 @@ $zqDefaults = [
  'ZENX_QUOTE_AREA_PRICE_BASIS' => 'Catalog price is per sq ft',
  'ZENX_QUOTE_FULFILLMENT_TYPES' => 'blank (all six types, default labels)',
  'ZENX_QUOTE_RATING_ENABLED' => 'Yes',
- 'ZENX_QUOTE_RATING_DEFAULT_STATE' => 'blank (set your shop state, e.g. FL)',
+ 'ZENX_QUOTE_RATING_DEFAULT_STATE' => 'blank (set your shop state code)',
  'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS' => 'blank (no suggestions)',
  'ZENX_QUOTE_BARRIER_ENABLED' => 'No (opt-in; set product + trigger categories first)',
  'ZENX_QUOTE_BARRIER_LABEL' => 'Vapor barrier',
@@ -1587,6 +1601,11 @@ $zqHelp = [
  'ZENX_QUOTE_REMINDER_DAYS' => 'Comma list of days before expiry to email the customer, e.g. 3,1 = three days before and the day before. Each sends once per quote; resending re-arms the schedule.',
  'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE' => 'In Auto mode, one last email after a sent/viewed quote expires. The quote is marked Expired either way.',
  'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS' => 'A sent/viewed quote with no answer joins the Needs follow-up list (and the digest) this many days after it was sent, or sooner when about to expire.',
+ 'ZENX_QUOTE_REMINDER_RECENTLY_EXPIRED_DAYS' => 'Expired quotes stay on the Needs follow-up list this many days past expiry.',
+ 'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE_WINDOW_DAYS' => 'The one expired-notice email may send within this many days after expiry.',
+ 'ZENX_QUOTE_REPORT_AGING_DAYS' => 'Report count of new/draft quotes older than this many days.',
+ 'ZENX_QUOTE_PALLET_RIDER_MAX_LB' => 'When rating freight, lines lighter than this ride the main pallet instead of getting their own.',
+ 'ZENX_QUOTE_TRANSITION_CATEGORY_WORD' => 'Category-name word that boosts a transition auto-match (blank = no boost).',
  'ZENX_QUOTE_REMINDER_DIGEST' => 'In Auto mode, one summary email per day of quotes needing follow-up. Only sent when the list is not empty.',
  'ZENX_QUOTE_REMINDER_DIGEST_EMAIL' => 'Where the daily follow-up digest goes.',
  'ZENX_QUOTE_REMINDER_FROM_NAME' => 'Name reminder emails are signed with.',
@@ -1653,6 +1672,9 @@ $zqSections = [
   'help' => 'Auto / Manual / Off, the reminder schedule, expired notice, follow-up list and daily digest. Preview what would send, or run the check now, in the panel below the Save bar.',
   'fields' => ['ZENX_QUOTE_REMINDER_MODE', 'ZENX_QUOTE_REMINDER_DAYS',
       'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE', 'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS',
+            'ZENX_QUOTE_REMINDER_RECENTLY_EXPIRED_DAYS', 'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE_WINDOW_DAYS',
+            'ZENX_QUOTE_REPORT_AGING_DAYS', 'ZENX_QUOTE_PALLET_RIDER_MAX_LB',
+            'ZENX_QUOTE_TRANSITION_CATEGORY_WORD',
       'ZENX_QUOTE_REMINDER_DIGEST', 'ZENX_QUOTE_REMINDER_DIGEST_EMAIL',
       'ZENX_QUOTE_REMINDER_FROM_NAME'],
   'advanced' => []],
@@ -1668,7 +1690,8 @@ $zqSections = [
       'ZENX_QUOTE_AREA_PRICE_BASIS', 'ZENX_QUOTE_RATING_ENABLED',
       'ZENX_QUOTE_RATING_DEFAULT_STATE'],
   'advanced' => ['ZENX_QUOTE_AREA_CATEGORIES', 'ZENX_QUOTE_FULFILLMENT_TYPES',
-      'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS']],
+      'ZENX_QUOTE_VENDOR_PICKUP_LOCATIONS', 'ZENX_QUOTE_PALLET_RIDER_MAX_LB',
+      'ZENX_QUOTE_TRANSITION_CATEGORY_WORD']],
  ['id' => 'barrier', 'title' => '8. Vapor barrier (Visqueen)', 'open' => false,
   'help' => 'Add / already-have / opt-out choice on click-lock flooring quotes. Set the barrier product, roll coverage and trigger categories, then turn it on.',
   'fields' => ['ZENX_QUOTE_BARRIER_ENABLED', 'ZENX_QUOTE_BARRIER_LABEL',
@@ -1897,7 +1920,7 @@ valid until <?php echo zq_e(date('M j, Y', strtotime((string)$zqDue['quote']['ex
 &middot; Sent value: <strong><?php echo zq_e(ZenxQuoteManager::money($report['sent_value'])); ?></strong>
 &middot; Won value: <strong><?php echo zq_e(ZenxQuoteManager::money($report['won_value'])); ?></strong>
 &middot; Win rate: <strong><?php echo zq_e($report['win_rate']); ?>%</strong>
-&middot; New/draft older than 3 days: <strong><?php echo (int)$report['aging']; ?></strong></p>
+&middot; New/draft older than <?php echo (int)$reportAgingDays; ?> days: <strong><?php echo (int)$report['aging']; ?></strong></p>
 <table class="table"><thead><tr><th>Status</th><th>Quotes</th><th>Value</th></tr></thead><tbody>
 <?php foreach (ZenxQuoteManager::statuses() as $s => $label) { ?>
 <tr><td><?php echo zq_e($label); ?></td><td><?php echo (int)($report['by_status'][$s]['c'] ?? 0); ?></td>
@@ -3243,7 +3266,7 @@ or from the optional cron script. Preview and settings are under the Settings ta
 <div class="card"><h3>At a glance</h3>
 <p>Win rate: <strong><?php echo zq_e($report['win_rate']); ?>%</strong> &middot;
 Won value: <strong><?php echo zq_e(ZenxQuoteManager::money($report['won_value'])); ?></strong> &middot;
-New/draft older than 3 days: <strong><?php echo (int)$report['aging']; ?></strong></p></div>
+New/draft older than <?php echo (int)$reportAgingDays; ?> days: <strong><?php echo (int)$report['aging']; ?></strong></p></div>
 <?php } ?>
 </div>
 <?php require DIR_WS_INCLUDES . 'footer.php'; ?>

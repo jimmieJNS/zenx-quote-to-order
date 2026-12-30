@@ -429,7 +429,7 @@ class ZenxQuoteRater
         // as Elite consolidates freight (Dec 22, 2026): a 4 lb
         // transition line must not add its own pallet to a
         // 3,960 lb flooring quote (88 cartons = 2 pallets at
-        // 963.6 sq ft/pallet, not 3). Heavy lines (>=150 lb)
+        // 963.6 sq ft/pallet, not 3). Heavy lines (at/over the rider threshold)
         // keep their own pallet(s); with no heavy line,
         // everything rides the heaviest line's pallet.
         if (count($lines) > 1) {
@@ -439,10 +439,11 @@ class ZenxQuoteRater
                     $mainIdx = $i;
                 }
             }
-            $hasHeavy = $lines[$mainIdx]['total_weight'] >= 150;
+            $riderMaxLb = max(0.0, (float)ZenxQuoteManager::cfg('PALLET_RIDER_MAX_LB', '150'));
+            $hasHeavy = $lines[$mainIdx]['total_weight'] >= $riderMaxLb;
             foreach ($lines as $i => $line) {
                 if ($i !== $mainIdx
-                    && (!$hasHeavy || $line['total_weight'] < 150)) {
+                    && (!$hasHeavy || $line['total_weight'] < $riderMaxLb)) {
                     $lines[$i]['pallets'] = 0;
                     $lines[$i]['pallet_rider'] = true;
                 }

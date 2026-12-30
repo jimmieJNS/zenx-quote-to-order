@@ -3835,7 +3835,8 @@ class ZenxQuoteManager
             if ($color !== '' && stripos($name, $color) !== false) $score += 50;
             if ($collection !== '' && stripos($catName, $collection) !== false) $score += 30;
             if ($collection !== '' && stripos($name, $collection) !== false) $score += 10;
-            if (stripos($catName, 'molding') !== false) $score += 10;
+            $transitionWord = trim(self::cfg('TRANSITION_CATEGORY_WORD', 'molding'));
+            if ($transitionWord !== '' && stripos($catName, $transitionWord) !== false) $score += 10;
             if ($type === 'stair_nose' && stripos($name, 'extra tall') !== false) $score -= 25;
             if ($score > 0) {
                 $pid = (int)$f['products_id'];
@@ -5635,6 +5636,18 @@ class ZenxQuoteManager
         return max(0, min(60, (int)self::cfg('REMINDER_FOLLOWUP_DAYS', '3')));
     }
 
+    /** Days a recently expired quote stays on the follow-up list. */
+    public static function recentlyExpiredDays(): int
+    {
+        return max(0, min(365, (int)self::cfg('REMINDER_RECENTLY_EXPIRED_DAYS', '30')));
+    }
+
+    /** Window after expiry in which the one expired notice may send. */
+    public static function expiredNoticeWindowDays(): int
+    {
+        return max(0, min(90, (int)self::cfg('REMINDER_EXPIRED_NOTICE_WINDOW_DAYS', '7')));
+    }
+
     /** Whole days from today until expiry (negative = past), or null. */
     public static function daysUntilExpiry(array $quote): ?int
     {
@@ -5683,7 +5696,7 @@ class ZenxQuoteManager
             if ($since !== null && $since >= self::followUpDays() && $reasons === []) {
                 $reasons[] = 'sent ' . $since . ' day' . ($since === 1 ? '' : 's') . ' ago, no answer yet';
             }
-        } elseif ($status === 'expired' && $until !== null && $until >= -30) {
+        } elseif ($status === 'expired' && $until !== null && $until >= -self::recentlyExpiredDays()) {
             $reasons[] = $until === 0 ? 'expired today'
                 : 'expired ' . abs($until) . ' day' . (abs($until) === 1 ? '' : 's') . ' ago';
         }
@@ -5701,7 +5714,7 @@ class ZenxQuoteManager
             . " OR (q.expiry_date IS NOT NULL AND q.expiry_date <> '0000-00-00'"
             . " AND q.expiry_date <= DATE_ADD(CURDATE(), INTERVAL " . $maxThreshold . " DAY))))"
             . " OR (q.status = 'expired' AND q.expiry_date IS NOT NULL"
-            . " AND q.expiry_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)))";
+            . " AND q.expiry_date >= DATE_SUB(CURDATE(), INTERVAL " . self::recentlyExpiredDays() . " DAY)))";
     }
 
     /** All quotes currently needing follow-up, soonest expiry first. */
@@ -5810,7 +5823,7 @@ class ZenxQuoteManager
         return null;
     }
 
-    /** Quotes whose expired notice is due (once, within 7 days of expiry). */
+    /** Quotes whose expired notice is due (once, within the configured window after expiry). */
     private static function expiredNoticeCandidates(): array
     {
         $rows = [];
@@ -5819,7 +5832,7 @@ class ZenxQuoteManager
             . " WHERE status IN ('sent','viewed','expired')"
             . " AND expiry_date IS NOT NULL AND expiry_date <> '0000-00-00'"
             . " AND expiry_date < CURDATE()"
-            . " AND expiry_date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)"
+            . " AND expiry_date >= DATE_SUB(CURDATE(), INTERVAL " . self::expiredNoticeWindowDays() . " DAY)"
             . " ORDER BY expiry_date ASC, quote_id ASC");
         while (!$r->EOF) {
             $quote = $r->fields;

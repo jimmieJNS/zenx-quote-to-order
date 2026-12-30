@@ -632,6 +632,10 @@ hide the question entirely. Saved forms add the built-in question in
 the Form builder (Ask: product add-ons seeds unsaved forms and the
 Flooring preset). Installer adds three settings; no database change.
 
+## v1.2.35 (2026-12-30)
+
+Hardcoded-audit: recently-expired follow-up days (30), expired-notice window (7), report aging days (3), pallet-rider weight (150 lb) and transition category word (molding) are now settings with defaults shown beside the fields; neutral examples in settings text; saved shop values unchanged. Installer adds five settings.
+
 ## v1.2.34 (2026-12-30)
 
 Sent quote, reminder and payment-form emails start at their heading; the core zen_mail template renders the store identity/logo header once, so it is no longer duplicated (admin Preview still shows the header). Document logo resolution prefers the core email logo (EMAIL_LOGO_FILENAME), so email, quote PDF and forms use the same logo file as core mail.
