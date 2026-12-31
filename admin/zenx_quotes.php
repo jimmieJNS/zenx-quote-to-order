@@ -630,8 +630,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'ZENX_QUOTE_REMINDER_MODE', 'ZENX_QUOTE_REMINDER_DAYS',
             'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE', 'ZENX_QUOTE_REMINDER_FOLLOWUP_DAYS',
             'ZENX_QUOTE_REMINDER_RECENTLY_EXPIRED_DAYS', 'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE_WINDOW_DAYS',
-            'ZENX_QUOTE_REPORT_AGING_DAYS', 'ZENX_QUOTE_PALLET_RIDER_MAX_LB',
-            'ZENX_QUOTE_TRANSITION_CATEGORY_WORD',
+            'ZENX_QUOTE_REPORT_AGING_DAYS', 'ZENX_QUOTE_LIST_PER_PAGE', 'ZENX_QUOTE_ARCHIVE_AFTER_DAYS',
+            'ZENX_QUOTE_PALLET_RIDER_MAX_LB', 'ZENX_QUOTE_TRANSITION_CATEGORY_WORD',
             'ZENX_QUOTE_REMINDER_DIGEST', 'ZENX_QUOTE_REMINDER_DIGEST_EMAIL',
             'ZENX_QUOTE_REMINDER_FROM_NAME', 'ZENX_QUOTE_TERMS', 'ZENX_QUOTE_EMAIL_CUSTOMER', 'ZENX_QUOTE_ITEMIZED_EMAIL', 'ZENX_QUOTE_ATTACH_QUOTE_PDF', 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS', 'ZENX_QUOTE_DOC_LOGO', 'ZENX_QUOTE_DOC_ACCENT_COLOR',
             'ZENX_QUOTE_EMAIL_ADMIN', 'ZENX_QUOTE_ADMIN_EMAIL', 'ZENX_QUOTE_AREA_ENABLED',
@@ -868,6 +868,33 @@ if (($action === 'detail' || $action === 'payment_form' || $action === 'email_pr
 }
 $filterStatus = (string)($_GET['status'] ?? '');
 $search = trim((string)($_GET['search'] ?? ''));
+$zqDateOk = static function ($v) {
+    $v = trim((string)$v);
+    if ($v === '') return '';
+    $d = DateTime::createFromFormat('Y-m-d', $v);
+    return ($d !== false && $d->format('Y-m-d') === $v) ? $v : '';
+};
+$dateFrom = $zqDateOk($_GET['date_from'] ?? '');
+$dateTo = $zqDateOk($_GET['date_to'] ?? '');
+if ($dateFrom !== '' && $dateTo !== '' && $dateFrom > $dateTo) { $zqSwap = $dateFrom; $dateFrom = $dateTo; $dateTo = $zqSwap; }
+// Working list = open + recent by default. Archived = finished
+// (expired/declined/converted/cancelled) older than the archive-age
+// setting (0 = archive finished quotes immediately). Nothing is
+// deleted or hidden for good: Archived and All always reach them.
+// An explicit status/search/date link without a view searches All,
+// so old bookmarks and status chips never come up empty by surprise.
+$listView = (string)($_GET['view'] ?? '');
+if (!in_array($listView, ['working', 'archived', 'all'], true)) {
+    $listView = ($filterStatus !== '' || $search !== '' || $dateFrom !== '' || $dateTo !== '') ? 'all' : 'working';
+}
+$archiveAfterDays = isset($settings['ZENX_QUOTE_ARCHIVE_AFTER_DAYS'])
+    ? max(0, min(36500, (int)$settings['ZENX_QUOTE_ARCHIVE_AFTER_DAYS'])) : 365;
+$zqArchivedSql = "(q.status IN ('expired','declined','converted','cancelled')"
+    . ($archiveAfterDays > 0
+        ? " AND COALESCE(q.last_modified, q.date_added) < DATE_SUB(NOW(), INTERVAL " . $archiveAfterDays . " DAY)"
+        : '')
+    . ')';
+$viewCounts = ['working' => 0, 'archived' => 0, 'all' => 0];
 $sortOptions = [
     'date_desc' => 'q.date_added DESC, q.quote_id DESC',
     'date_asc' => 'q.date_added ASC, q.quote_id ASC',
@@ -876,11 +903,27 @@ $sortOptions = [
     'name_asc' => 'q.customer_name ASC, q.quote_id DESC',
 ];
 $sort = isset($sortOptions[(string)($_GET['sort'] ?? '')]) ? (string)$_GET['sort'] : 'date_desc';
-$perPage = 25;
+$perPageSetting = (int)($settings['ZENX_QUOTE_LIST_PER_PAGE'] ?? 25);
+$perPageSetting = $perPageSetting <= 0 ? 25 : max(5, min(200, $perPageSetting));
+$perPageOptions = array_values(array_unique(array_merge([10, 25, 50, 100], [$perPageSetting])));
+sort($perPageOptions);
+$perPage = in_array((int)($_GET['per_page'] ?? 0), $perPageOptions, true)
+    ? (int)$_GET['per_page'] : $perPageSetting;
 $page = max(1, (int)($_GET['page'] ?? 1));
 $rows = []; $rowItems = []; $listTotal = 0; $listPages = 1;
 if ($action !== 'detail' && $action !== 'payment_form' && $action !== 'email_preview') {
+    $r = $db->Execute("SELECT COUNT(*) AS c, COALESCE(SUM(CASE WHEN " . $zqArchivedSql
+        . " THEN 1 ELSE 0 END), 0) AS a FROM " . ZenxQuoteManager::quotesTable() . " q");
+    if (!$r->EOF) {
+        $viewCounts['all'] = (int)$r->fields['c'];
+        $viewCounts['archived'] = (int)$r->fields['a'];
+        $viewCounts['working'] = $viewCounts['all'] - $viewCounts['archived'];
+    }
     $where = '1=1';
+    if ($listView === 'archived') $where .= " AND " . $zqArchivedSql;
+    elseif ($listView === 'working') $where .= " AND NOT " . $zqArchivedSql;
+    if ($dateFrom !== '') $where .= " AND q.date_added >= '" . $dateFrom . " 00:00:00'";
+    if ($dateTo !== '') $where .= " AND q.date_added < DATE_ADD('" . $dateTo . "', INTERVAL 1 DAY)";
     if ($filterStatus === 'followup') {
         $where .= " AND " . ZenxQuoteManager::followUpWhereSql();
     } elseif ($filterStatus !== '' && isset(ZenxQuoteManager::statuses()[$filterStatus])) {
@@ -1436,6 +1479,8 @@ $fields = [
  'ZENX_QUOTE_REMINDER_RECENTLY_EXPIRED_DAYS' => ['Recently expired stays on follow-up list (days)', 'text'],
  'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE_WINDOW_DAYS' => ['Expired notice window (days after expiry)', 'text'],
  'ZENX_QUOTE_REPORT_AGING_DAYS' => ['Report: new/draft older than (days)', 'text'],
+ 'ZENX_QUOTE_LIST_PER_PAGE' => ['Admin list: quotes per page (default 25)', 'text'],
+ 'ZENX_QUOTE_ARCHIVE_AFTER_DAYS' => ['Admin list: archive finished quotes after (days, 0 = right away)', 'text'],
  'ZENX_QUOTE_PALLET_RIDER_MAX_LB' => ['Pallet rider: light lines under (lb) ride the main pallet', 'text'],
  'ZENX_QUOTE_TRANSITION_CATEGORY_WORD' => ['Transition auto-match category word', 'text'],
  'ZENX_QUOTE_REMINDER_DIGEST' => ['Daily follow-up digest email (Auto mode, only when list not empty)', 'bool'],
@@ -1542,6 +1587,8 @@ $zqDefaults = [
  'ZENX_QUOTE_REMINDER_RECENTLY_EXPIRED_DAYS' => '30',
  'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE_WINDOW_DAYS' => '7',
  'ZENX_QUOTE_REPORT_AGING_DAYS' => '3',
+ 'ZENX_QUOTE_LIST_PER_PAGE' => '25',
+ 'ZENX_QUOTE_ARCHIVE_AFTER_DAYS' => '365 (finished quotes move to the Archived tab after a year; nothing is deleted)',
  'ZENX_QUOTE_PALLET_RIDER_MAX_LB' => '150',
  'ZENX_QUOTE_TRANSITION_CATEGORY_WORD' => 'molding',
  'ZENX_QUOTE_REMINDER_DIGEST' => 'Yes',
@@ -1604,6 +1651,8 @@ $zqHelp = [
  'ZENX_QUOTE_REMINDER_RECENTLY_EXPIRED_DAYS' => 'Expired quotes stay on the Needs follow-up list this many days past expiry.',
  'ZENX_QUOTE_REMINDER_EXPIRED_NOTICE_WINDOW_DAYS' => 'The one expired-notice email may send within this many days after expiry.',
  'ZENX_QUOTE_REPORT_AGING_DAYS' => 'Report count of new/draft quotes older than this many days.',
+ 'ZENX_QUOTE_LIST_PER_PAGE' => 'How many quotes each page of the admin list shows. Staff can pick a different count on the list itself.',
+ 'ZENX_QUOTE_ARCHIVE_AFTER_DAYS' => 'Expired, declined, converted and cancelled quotes older than this move off the Working list onto the Archived tab. 0 archives them as soon as they finish. Archiving only changes which tab shows them — nothing is deleted, and search/status links still find them under All.',
  'ZENX_QUOTE_PALLET_RIDER_MAX_LB' => 'When rating freight, lines lighter than this ride the main pallet instead of getting their own.',
  'ZENX_QUOTE_TRANSITION_CATEGORY_WORD' => 'Category-name word that boosts a transition auto-match (blank = no boost).',
  'ZENX_QUOTE_REMINDER_DIGEST' => 'In Auto mode, one summary email per day of quotes needing follow-up. Only sent when the list is not empty.',
@@ -1699,6 +1748,10 @@ $zqSections = [
       'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES', 'ZENX_QUOTE_BARRIER_REQUIRE_CHOICE'],
   'advanced' => ['ZENX_QUOTE_BARRIER_PRODUCT_ID', 'ZENX_QUOTE_BARRIER_EXCLUDE_CATEGORY_NAMES',
       'ZENX_QUOTE_BARRIER_PRODUCT_IDS', 'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES']],
+ ['id' => 'adminlist', 'title' => '9. Admin list & archive', 'open' => false,
+  'help' => 'Quotes per page, and when finished quotes move from the Working list to the Archived tab (nothing is ever deleted by archiving).',
+  'fields' => ['ZENX_QUOTE_LIST_PER_PAGE', 'ZENX_QUOTE_ARCHIVE_AFTER_DAYS'],
+  'advanced' => []],
 ];
 $zqPlaced = [];
 foreach ($zqSections as $zqSection) {
@@ -3121,18 +3174,30 @@ through the pay link goes through normal checkout instead.</small></p>
 </script>
 
 <?php } else { $zqAllCount = array_sum(array_map(static fn($s) => $s['c'], $report['by_status']));
-$zqListUrl = static function (array $params) use ($filterStatus, $search, $sort) {
-    $base = [];
+$zqListUrl = static function (array $params) use ($filterStatus, $search, $sort, $listView, $dateFrom, $dateTo, $perPage, $perPageSetting) {
+    $base = ['view' => $listView];
     if ($filterStatus !== '') $base['status'] = $filterStatus;
     if ($search !== '') $base['search'] = $search;
+    if ($dateFrom !== '') $base['date_from'] = $dateFrom;
+    if ($dateTo !== '') $base['date_to'] = $dateTo;
     if ($sort !== 'date_desc') $base['sort'] = $sort;
+    if ($perPage !== $perPageSetting) $base['per_page'] = $perPage;
     return zen_href_link(FILENAME_ZENX_QUOTES, http_build_query(array_merge($base, $params)));
 }; ?>
 <div class="card">
 <h3>Quote requests</h3>
+<nav class="zq-chips" aria-label="Working, archived or all quotes">
+<?php foreach (['working' => 'Working', 'archived' => 'Archived', 'all' => 'All quotes'] as $zqViewKey => $zqViewLabel) { ?>
+<a class="zq-chip<?php echo $listView === $zqViewKey ? ' active' : ''; ?>"
+ href="<?php echo zq_url($zqListUrl(['view' => $zqViewKey, 'page' => 1])); ?>"><?php echo $zqViewLabel; ?>
+ <span class="zq-count"><?php echo (int)$viewCounts[$zqViewKey]; ?></span></a>
+<?php } ?>
+</nav>
+<p class="zq-sub">Working = open quotes plus finished ones from the last <?php echo (int)$archiveAfterDays; ?> days.
+Archived = expired / declined / converted / cancelled older than that. Nothing is deleted — Archived and All always reach every quote.</p>
 <nav class="zq-chips" aria-label="Filter by status">
 <a class="zq-chip<?php echo $filterStatus === '' ? ' active' : ''; ?>"
- href="<?php echo zq_url($zqListUrl(['status' => '', 'page' => 1])); ?>">All <span class="zq-count"><?php echo (int)$zqAllCount; ?></span></a>
+ href="<?php echo zq_url($zqListUrl(['status' => '', 'page' => 1])); ?>">All statuses <span class="zq-count"><?php echo (int)$zqAllCount; ?></span></a>
 <a class="zq-chip<?php echo $filterStatus === 'followup' ? ' active' : ''; ?>"
  href="<?php echo zq_url($zqListUrl(['status' => 'followup', 'page' => 1])); ?>">Needs follow-up
  <span class="zq-count"><?php echo (int)$report['followup']; ?></span></a>
@@ -3144,7 +3209,8 @@ $zqListUrl = static function (array $params) use ($filterStatus, $search, $sort)
 <?php } ?>
 </nav>
 <?php echo zen_draw_form('zq_filter', FILENAME_ZENX_QUOTES, '', 'get'); ?>
-<?php if ($filterStatus !== '') echo zen_draw_hidden_field('status', $filterStatus); ?>
+<?php if ($filterStatus !== '') echo zen_draw_hidden_field('status', $filterStatus);
+echo zen_draw_hidden_field('view', $listView); ?>
 <div class="zq-search">
 <div class="zq-grow"><label>Search</label>
 <input type="search" name="search" class="form-control" value="<?php echo zq_e($search); ?>"
@@ -3156,16 +3222,29 @@ $zqListUrl = static function (array $params) use ($filterStatus, $search, $sort)
     'name_asc' => 'Customer name'] as $v => $label) { ?>
 <option value="<?php echo $v; ?>"<?php echo $sort === $v ? ' selected' : ''; ?>><?php echo $label; ?></option>
 <?php } ?></select></div>
+<div><label>From date</label>
+<input type="date" name="date_from" class="form-control" value="<?php echo zq_e($dateFrom); ?>"></div>
+<div><label>To date</label>
+<input type="date" name="date_to" class="form-control" value="<?php echo zq_e($dateTo); ?>"></div>
+<div><label>Per page</label>
+<select name="per_page" class="form-control">
+<?php foreach ($perPageOptions as $zqPp) { ?>
+<option value="<?php echo (int)$zqPp; ?>"<?php echo $perPage === $zqPp ? ' selected' : ''; ?>><?php echo (int)$zqPp; ?></option>
+<?php } ?></select></div>
 <div><button type="submit" class="btn btn-primary">Search</button>
-<?php if ($search !== '' || $filterStatus !== '') { ?>
+<?php if ($search !== '' || $filterStatus !== '' || $dateFrom !== '' || $dateTo !== '' || $listView !== 'working') { ?>
 <a class="btn btn-default" href="<?php echo zq_url(zen_href_link(FILENAME_ZENX_QUOTES)); ?>">Clear</a>
 <?php } ?></div>
 </div>
 </form>
-<p class="zq-sub"><?php echo (int)$listTotal; ?> quote<?php echo $listTotal === 1 ? '' : 's'; ?>
+<p class="zq-sub"><?php echo $listTotal > 0
+    ? 'Showing ' . (($page - 1) * $perPage + 1) . '–' . min($listTotal, $page * $perPage) . ' of ' . (int)$listTotal
+    : '0'; ?> quote<?php echo $listTotal === 1 ? '' : 's'; ?>
+ &middot; <?php echo $listView === 'archived' ? 'Archived' : ($listView === 'all' ? 'All quotes' : 'Working'); ?>
 <?php echo $filterStatus === 'followup' ? ' &middot; Needs follow-up'
     : ($filterStatus !== '' ? ' &middot; ' . zq_e(ZenxQuoteManager::statusLabel($filterStatus)) : ''); ?>
-<?php echo $search !== '' ? ' matching &ldquo;' . zq_e($search) . '&rdquo;' : ''; ?></p>
+<?php echo $search !== '' ? ' matching &ldquo;' . zq_e($search) . '&rdquo;' : ''; ?>
+<?php echo ($dateFrom !== '' || $dateTo !== '') ? ' &middot; ' . zq_e($dateFrom !== '' ? $dateFrom : '…') . ' to ' . zq_e($dateTo !== '' ? $dateTo : '…') : ''; ?></p>
 <?php if ($rows === []) { ?><p>No quotes found.</p><?php } else { ?>
 <div class="zq-table-wrap">
 <table class="table zq-list"><thead><tr>
@@ -3248,9 +3327,16 @@ echo zen_draw_hidden_field('return', 'list'); ?>
 </div>
 <?php if ($listPages > 1) { ?>
 <nav class="zq-pager" aria-label="Quote pages">
-<?php if ($page > 1) { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $page - 1])); ?>">&larr; Previous</a><?php } ?>
+<?php if ($page > 1) { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => 1])); ?>">&laquo; First</a>
+<a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $page - 1])); ?>">&larr; Previous</a><?php } ?>
+<?php $zqPagerFrom = max(1, min($page - 2, $listPages - 4)); $zqPagerTo = min($listPages, $zqPagerFrom + 4);
+for ($zqPg = $zqPagerFrom; $zqPg <= $zqPagerTo; $zqPg++) {
+    if ($zqPg === $page) { ?><span class="btn btn-primary btn-sm" aria-current="page"><?php echo (int)$zqPg; ?></span><?php }
+    else { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $zqPg])); ?>"><?php echo (int)$zqPg; ?></a><?php }
+} ?>
 <span>Page <?php echo (int)$page; ?> of <?php echo (int)$listPages; ?></span>
-<?php if ($page < $listPages) { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $page + 1])); ?>">Next &rarr;</a><?php } ?>
+<?php if ($page < $listPages) { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $page + 1])); ?>">Next &rarr;</a>
+<a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $listPages])); ?>">Last &raquo;</a><?php } ?>
 </nav>
 <?php } ?>
 <?php } ?>

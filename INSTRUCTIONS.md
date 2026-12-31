@@ -632,6 +632,21 @@ hide the question entirely. Saved forms add the built-in question in
 the Form builder (Ask: product add-ons seeds unsaved forms and the
 Flooring preset). Installer adds three settings; no database change.
 
+## v1.2.36 (2026-12-30)
+
+Admin list pagination/archive: Working / Archived / All tabs with
+counts (Working is the default — open quotes plus finished ones from
+the last Archive After days, default 365; Archived is expired /
+declined / converted / cancelled older than that; 0 archives finished
+quotes right away). Real pagination with a Quotes Per Page setting
+(default 25, staff can pick 10/25/50/100 on the list), numbered
+First/Previous/Next/Last pager, Showing X-Y of Z, search, status
+chips, and From/To date filters that all carry through the pager.
+Archiving only changes which tab shows a quote — nothing is deleted,
+and explicit status/search/date links search All so old bookmarks
+still find everything. Two new settings (Settings > 9. Admin list &
+archive); no table changes, no quote/email/checkout behavior changes.
+
 ## v1.2.35 (2026-12-30)
 
 Hardcoded-audit: recently-expired follow-up days (30), expired-notice window (7), report aging days (3), pallet-rider weight (150 lb) and transition category word (molding) are now settings with defaults shown beside the fields; neutral examples in settings text; saved shop values unchanged. Installer adds five settings.
