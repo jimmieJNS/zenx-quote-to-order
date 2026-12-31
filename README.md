@@ -655,7 +655,7 @@ hide the question entirely. Saved forms add the built-in question in
 the Form builder (Ask: product add-ons seeds unsaved forms and the
 Flooring preset). Installer adds three settings; no database change.
 
-## v1.2.36 (2026-12-30)
+## v1.2.37 (2026-12-30)
 
 Admin list pagination/archive: Working / Archived / All tabs with
 counts (Working is the default — open quotes plus finished ones from

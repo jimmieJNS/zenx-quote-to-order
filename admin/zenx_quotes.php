@@ -909,7 +909,7 @@ $perPageOptions = array_values(array_unique(array_merge([10, 25, 50, 100], [$per
 sort($perPageOptions);
 $perPage = in_array((int)($_GET['per_page'] ?? 0), $perPageOptions, true)
     ? (int)$_GET['per_page'] : $perPageSetting;
-$page = max(1, (int)($_GET['page'] ?? 1));
+$zqPage = max(1, (int)($_GET['page'] ?? 1));
 $rows = []; $rowItems = []; $listTotal = 0; $listPages = 1;
 if ($action !== 'detail' && $action !== 'payment_form' && $action !== 'email_preview') {
     $r = $db->Execute("SELECT COUNT(*) AS c, COALESCE(SUM(CASE WHEN " . $zqArchivedSql
@@ -942,12 +942,12 @@ if ($action !== 'detail' && $action !== 'payment_form' && $action !== 'email_pre
     $r = $db->Execute("SELECT COUNT(*) AS c FROM " . ZenxQuoteManager::quotesTable() . " q WHERE " . $where);
     $listTotal = $r->EOF ? 0 : (int)$r->fields['c'];
     $listPages = max(1, (int)ceil($listTotal / $perPage));
-    if ($page > $listPages) $page = $listPages;
+    if ($zqPage > $listPages) $zqPage = $listPages;
     $r = $db->Execute("SELECT q.*, (SELECT h.comment FROM " . ZenxQuoteManager::historyTable()
         . " h WHERE h.quote_id = q.quote_id ORDER BY h.history_id ASC LIMIT 1) AS zq_first_history"
         . " FROM " . ZenxQuoteManager::quotesTable() . " q WHERE " . $where
         . " ORDER BY " . $sortOptions[$sort]
-        . " LIMIT " . $perPage . " OFFSET " . (($page - 1) * $perPage));
+        . " LIMIT " . $perPage . " OFFSET " . (($zqPage - 1) * $perPage));
     while (!$r->EOF) { $rows[] = $r->fields; $r->MoveNext(); }
     if ($rows !== []) {
         $ids = implode(',', array_map(static fn($row) => (int)$row['quote_id'], $rows));
@@ -3238,7 +3238,7 @@ echo zen_draw_hidden_field('view', $listView); ?>
 </div>
 </form>
 <p class="zq-sub"><?php echo $listTotal > 0
-    ? 'Showing ' . (($page - 1) * $perPage + 1) . '–' . min($listTotal, $page * $perPage) . ' of ' . (int)$listTotal
+    ? 'Showing ' . (($zqPage - 1) * $perPage + 1) . '–' . min($listTotal, $zqPage * $perPage) . ' of ' . (int)$listTotal
     : '0'; ?> quote<?php echo $listTotal === 1 ? '' : 's'; ?>
  &middot; <?php echo $listView === 'archived' ? 'Archived' : ($listView === 'all' ? 'All quotes' : 'Working'); ?>
 <?php echo $filterStatus === 'followup' ? ' &middot; Needs follow-up'
@@ -3327,15 +3327,15 @@ echo zen_draw_hidden_field('return', 'list'); ?>
 </div>
 <?php if ($listPages > 1) { ?>
 <nav class="zq-pager" aria-label="Quote pages">
-<?php if ($page > 1) { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => 1])); ?>">&laquo; First</a>
-<a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $page - 1])); ?>">&larr; Previous</a><?php } ?>
-<?php $zqPagerFrom = max(1, min($page - 2, $listPages - 4)); $zqPagerTo = min($listPages, $zqPagerFrom + 4);
+<?php if ($zqPage > 1) { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => 1])); ?>">&laquo; First</a>
+<a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $zqPage - 1])); ?>">&larr; Previous</a><?php } ?>
+<?php $zqPagerFrom = max(1, min($zqPage - 2, $listPages - 4)); $zqPagerTo = min($listPages, $zqPagerFrom + 4);
 for ($zqPg = $zqPagerFrom; $zqPg <= $zqPagerTo; $zqPg++) {
-    if ($zqPg === $page) { ?><span class="btn btn-primary btn-sm" aria-current="page"><?php echo (int)$zqPg; ?></span><?php }
+    if ($zqPg === $zqPage) { ?><span class="btn btn-primary btn-sm" aria-current="page"><?php echo (int)$zqPg; ?></span><?php }
     else { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $zqPg])); ?>"><?php echo (int)$zqPg; ?></a><?php }
 } ?>
-<span>Page <?php echo (int)$page; ?> of <?php echo (int)$listPages; ?></span>
-<?php if ($page < $listPages) { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $page + 1])); ?>">Next &rarr;</a>
+<span>Page <?php echo (int)$zqPage; ?> of <?php echo (int)$listPages; ?></span>
+<?php if ($zqPage < $listPages) { ?><a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $zqPage + 1])); ?>">Next &rarr;</a>
 <a class="btn btn-default btn-sm" href="<?php echo zq_url($zqListUrl(['page' => $listPages])); ?>">Last &raquo;</a><?php } ?>
 </nav>
 <?php } ?>
