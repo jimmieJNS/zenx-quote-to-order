@@ -93,7 +93,9 @@ converting a quote carries the type through to the order.
 
 ## Install
 
-1. Copy the `ZenxQuote` folder into your store's `zc_plugins/` folder.
+1. Unzip the package in your store root (it unpacks into
+   `zc_plugins/ZenxQuote/`), or copy the `ZenxQuote` folder into
+   your store's `zc_plugins/` folder yourself.
 2. Admin → Modules → Plugin Manager → install
    **zenX Quote-to-Order & Pay Link**.
 3. Review Configuration → zenX Quote-to-Order: where the Request a
@@ -631,6 +633,48 @@ nothing is added or priced automatically, and non-matching products
 hide the question entirely. Saved forms add the built-in question in
 the Form builder (Ask: product add-ons seeds unsaved forms and the
 Flooring preset). Installer adds three settings; no database change.
+
+## v1.2.38 (2026-12-31)
+
+Library review fixes. Checkout-paid quote orders no longer get
+their product lines twice (the quote links to the order after
+core has written the lines, and only fills an order that has
+none). PayPal Website Payments Standard now links the quote to
+the IPN-created order (an IPN auto-loader is included for Zen
+Cart before 2.2.3) and the customer returning from PayPal is no
+longer told to accept and pay again. The same product on two
+quote lines reaches checkout with the quantities added together.
+Product options (including typed text and multiple checkboxes)
+are shown in admin, on the customer quote page, in the email and
+in the PDF, survive into the cart and onto the order, and the
+starting price includes sale/special/group pricing plus option
+prices. Pound/euro and accented letters render correctly in
+email and PDF; a currency symbol the PDF font cannot draw prints
+as its currency code instead. New settings with defaults shown
+beside the fields: quote requests per hour per visitor/email
+(default 5, kept in the database), quote link lifetime in days
+(default 180, 0 = never), plus Require full name, Require full
+delivery address and the checkout-module map now appear on the
+settings page. The full quote form has the same honeypot and
+minimum-time spam checks as the popup. A photo the server cannot
+re-encode is refused instead of stored with camera location
+data. Manual reminder emails report failure honestly. Payment
+authorization forms no longer attach by default on a fresh
+install (existing shops keep their choice) and the card form has
+no security-code field. Each quote line has a Service choice
+(Auto / Service / Goods) so names like "Labor Law Poster" are
+not treated as labor; staff-only text only hides when marked
+Internal:/Staff: and saving warns when text will be hidden.
+Direct-conversion orders use the customer's country (asked on
+the form, or from their account) instead of always the store
+country. Upgrades no longer re-add the bundled order-total or
+shipping module after the owner removed one. Flooring-only
+settings sit under Advanced until the flooring questionnaire,
+area quoting or the vapor-barrier choice is in use. Note: a
+deposit checkout order's total is the deposit due now, so sales
+reports show the deposit only; the balance owed is noted on the
+order. The zip now unpacks at `zc_plugins/` in the store root,
+and the full history lives in CHANGELOG.md.
 
 ## v1.2.36 (2026-12-30)
 

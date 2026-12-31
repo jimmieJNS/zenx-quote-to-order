@@ -115,6 +115,8 @@ function zq_save_quote($quoteId, $adminId, $allowAutoTax = false)
             'waste_percent' => (float)($_POST['line_waste'][$i] ?? 0),
             'unit_basis' => (string)($_POST['line_unit_basis'][$i] ?? 'each'),
             'attributes' => (string)($_POST['line_attributes'][$i] ?? ''),
+            'is_service' => in_array(($_POST['line_service'][$i] ?? ''), ['0', '1'], true)
+                ? (int)$_POST['line_service'][$i] : null,
             'note' => (string)($_POST['line_note'][$i] ?? ''),
             // Taxable tick per line; forms without the marker fall
             // back to the labor-name check instead of untaxing all.
@@ -223,6 +225,27 @@ function zq_save_quote($quoteId, $adminId, $allowAutoTax = false)
     }
     ZenxQuoteManager::refreshTotals($quoteId);
     ZenxQuoteManager::barrierReconcileAfterLineEdit($quoteId, $adminId);
+    // Warn when staff text will be hidden from the customer, so a
+    // note never vanishes silently (staff notes belong in
+    // Internal notes; "Internal:" / "Staff:" markers also hide).
+    $zqHidden = [];
+    foreach ($postedLines as $postedLine) {
+        if (ZenxQuoteManager::hiddenFromCustomer(
+            (string)($postedLine['note'] ?? ''), true)) {
+            $zqHidden[] = 'a line note';
+            break;
+        }
+    }
+    if (ZenxQuoteManager::hiddenFromCustomer(
+        (string)($_POST['customer_message'] ?? ''))) {
+        $zqHidden[] = 'part of the customer message';
+    }
+    if ($zqHidden !== []) {
+        zq_message('Heads up: ' . implode(' and ', $zqHidden)
+            . ' reads as a staff note and will NOT be shown to the '
+            . 'customer. Staff-only text belongs in Internal notes.',
+            'caution');
+    }
     return '';
 }
 
@@ -621,7 +644,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_LOCATION', 'ZENX_QUOTE_QUESTIONNAIRE_ASK_PHOTO',
             'ZENX_QUOTE_QUESTIONNAIRE_ASK_NOTES', 'ZENX_QUOTE_QUESTIONNAIRE_PHOTO_MAX_MB',
             'ZENX_QUOTE_QUESTIONNAIRE_MIN_SECONDS', 'ZENX_QUOTE_ALLOW_GUEST',
-            'ZENX_QUOTE_REQUIRE_PHONE', 'ZENX_QUOTE_DEFAULT_EXPIRY_DAYS', 'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT',
+            'ZENX_QUOTE_REQUIRE_PHONE', 'ZENX_QUOTE_REQUIRE_FULL_NAME',
+            'ZENX_QUOTE_REQUIRE_DELIVERY_ADDRESS',
+            'ZENX_QUOTE_REQUEST_LIMIT_PER_HOUR', 'ZENX_QUOTE_LINK_EXPIRY_DAYS',
+            'ZENX_QUOTE_PAYMENT_MODULES', 'ZENX_QUOTE_DEFAULT_EXPIRY_DAYS', 'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT',
             'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT', 'ZENX_QUOTE_MATERIALS_ONLY_FULL_PAY',
             'ZENX_QUOTE_INSTALL_SERVICE_AREA',
             'ZENX_QUOTE_TAX_MODE', 'ZENX_QUOTE_TAX_RATE_PERCENT', 'ZENX_QUOTE_TAX_ON_SHIPPING',
@@ -679,6 +705,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'coverage_sqft' => (float)($_POST['line_coverage'][$i] ?? 0),
                 'unit_basis' => (string)($_POST['line_unit_basis'][$i] ?? 'each'),
                 'waste_percent' => ($_POST['line_waste'][$i] ?? ''),
+                'attributes' => (string)($_POST['line_attributes'][$i] ?? ''),
+                'is_service' => in_array(($_POST['line_service'][$i] ?? ''), ['0', '1'], true)
+                    ? (int)$_POST['line_service'][$i] : null,
                 'note' => (string)($_POST['line_note'][$i] ?? '')];
         }
         $zqNewDestCity = trim((string)($_POST['zq_rate_dest_city'] ?? ''));
@@ -1462,6 +1491,11 @@ $fields = [
  'ZENX_QUOTE_QUESTIONNAIRE_MIN_SECONDS' => ['Popup spam minimum fill seconds (0 = off)', 'text'],
  'ZENX_QUOTE_ALLOW_GUEST' => ['Allow guest requests', 'bool'],
  'ZENX_QUOTE_REQUIRE_PHONE' => ['Require phone number', 'bool'],
+ 'ZENX_QUOTE_REQUIRE_FULL_NAME' => ['Require full name (first + last)', 'bool'],
+ 'ZENX_QUOTE_REQUIRE_DELIVERY_ADDRESS' => ['Require full delivery address', 'bool'],
+ 'ZENX_QUOTE_REQUEST_LIMIT_PER_HOUR' => ['Quote requests per hour, per visitor/email (0 = off)', 'text'],
+ 'ZENX_QUOTE_LINK_EXPIRY_DAYS' => ['Quote link lifetime (days since sent, 0 = never expires)', 'text'],
+ 'ZENX_QUOTE_PAYMENT_MODULES' => ['Checkout module for each payment choice (key:module, comma separated)', 'area'],
  'ZENX_QUOTE_DEFAULT_EXPIRY_DAYS' => ['Default validity (days, 0 = none)', 'text'],
  'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT' => ['Default deposit % — not sure / no install answer (0 = full due)', 'text'],
  'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT' => ['Installation deposit % (balance on completion)', 'text'],
@@ -1570,6 +1604,11 @@ $zqDefaults = [
  'ZENX_QUOTE_QUESTIONNAIRE_MIN_SECONDS' => '3',
  'ZENX_QUOTE_ALLOW_GUEST' => 'Yes',
  'ZENX_QUOTE_REQUIRE_PHONE' => 'No',
+ 'ZENX_QUOTE_REQUIRE_FULL_NAME' => 'No',
+ 'ZENX_QUOTE_REQUIRE_DELIVERY_ADDRESS' => 'No',
+ 'ZENX_QUOTE_REQUEST_LIMIT_PER_HOUR' => '5',
+ 'ZENX_QUOTE_LINK_EXPIRY_DAYS' => '180',
+ 'ZENX_QUOTE_PAYMENT_MODULES' => 'credit_card:authorizenet_accept,paypal:paypalr,zelle:zelle,check:moneyorder (only installed modules preselect)',
  'ZENX_QUOTE_DEFAULT_EXPIRY_DAYS' => '14',
  'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT' => '0 (full amount due)',
  'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT' => '50',
@@ -1598,7 +1637,7 @@ $zqDefaults = [
  'ZENX_QUOTE_EMAIL_CUSTOMER' => 'Yes',
  'ZENX_QUOTE_ITEMIZED_EMAIL' => 'Yes',
  'ZENX_QUOTE_ATTACH_QUOTE_PDF' => 'Yes',
- 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => 'Yes',
+ 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => 'No (card form asks for card details on paper — turn on deliberately)',
  'ZENX_QUOTE_DOC_LOGO' => 'blank (template/header logo)',
  'ZENX_QUOTE_DOC_ACCENT_COLOR' => '#1b3a5c (navy)',
  'ZENX_QUOTE_EMAIL_ADMIN' => 'Yes',
@@ -1670,6 +1709,10 @@ $zqHelp = [
  'ZENX_QUOTE_BARRIER_TRIGGER_CATEGORIES' => 'Products count by master category inside these trees. Prune moldings/glue-down branches with the excluded-names setting.',
  'ZENX_QUOTE_BARRIER_COVERAGE_SQFT' => 'Rolls needed = quote flooring sq ft / coverage, rounded up. Price always from the catalog at add time; tax updates by the barrier amount only; shipping/freight after a sent quote is flagged for re-rate, never silently final.',
  'ZENX_QUOTE_BARRIER_HIGH_MOISTURE_STATES' => 'Wording emphasis only. The choice keys on concrete subfloor in every state.',
+ 'ZENX_QUOTE_REQUEST_LIMIT_PER_HOUR' => 'Kept in the database by visitor address and email, so a new session does not reset it. Each request emails the typed address, so this also caps mail to an address someone else typed.',
+ 'ZENX_QUOTE_LINK_EXPIRY_DAYS' => 'After this many days the customer link in old emails stops showing the quote. Staff can resend for a fresh link. 0 = links never expire.',
+ 'ZENX_QUOTE_PAYMENT_MODULES' => 'Which checkout payment module to preselect for each payment choice, as key:module pairs (module = file name without .php). A choice with no pair, or a module that is not installed, preselects nothing.',
+ 'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => 'Attaches check + credit-card authorization forms to every quote email. The card form has no security-code field. Default off — turn on only if your shop takes payment that way.',
 ];
 // Sections in the order a shop works through them. 'advanced' fields
 // sit in a collapsed Advanced block inside their section. Any field
@@ -1713,6 +1756,7 @@ $zqSections = [
       'ZENX_QUOTE_MATERIALS_ONLY_FULL_PAY',
       'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT', 'ZENX_QUOTE_PAYMENT_FEE_PERCENT',
       'ZENX_QUOTE_PAYMENT_METHODS', 'ZENX_QUOTE_PAYMENT_FEE_METHODS',
+      'ZENX_QUOTE_PAYMENT_MODULES',
       'ZENX_QUOTE_ITEMIZED_EMAIL', 'ZENX_QUOTE_ATTACH_QUOTE_PDF',
       'ZENX_QUOTE_ATTACH_PAYMENT_FORMS', 'ZENX_QUOTE_DOC_LOGO',
       'ZENX_QUOTE_DOC_ACCENT_COLOR', 'ZENX_QUOTE_TERMS'],
@@ -1731,7 +1775,9 @@ $zqSections = [
   'help' => 'How long a sent quote stays valid, who gets emailed, and who may request a quote.',
   'fields' => ['ZENX_QUOTE_DEFAULT_EXPIRY_DAYS', 'ZENX_QUOTE_EMAIL_CUSTOMER',
       'ZENX_QUOTE_EMAIL_ADMIN', 'ZENX_QUOTE_ADMIN_EMAIL', 'ZENX_QUOTE_ALLOW_GUEST',
-      'ZENX_QUOTE_REQUIRE_PHONE'],
+      'ZENX_QUOTE_REQUIRE_PHONE', 'ZENX_QUOTE_REQUIRE_FULL_NAME',
+      'ZENX_QUOTE_REQUIRE_DELIVERY_ADDRESS',
+      'ZENX_QUOTE_REQUEST_LIMIT_PER_HOUR', 'ZENX_QUOTE_LINK_EXPIRY_DAYS'],
   'advanced' => []],
  ['id' => 'area', 'title' => '7. Area quoting & admin shipping', 'open' => false,
   'help' => 'Square-foot quoting for area products, plus the admin fulfillment types, live rating panel and vendor pickup suggestions.',
@@ -1753,6 +1799,32 @@ $zqSections = [
   'fields' => ['ZENX_QUOTE_LIST_PER_PAGE', 'ZENX_QUOTE_ARCHIVE_AFTER_DAYS'],
   'advanced' => []],
 ];
+// Trade-specific settings only front-and-center for shops using
+// the flooring questionnaire; other shops find them under
+// Advanced (search still finds every setting).
+if (!ZenxQuoteManager::flooringFormInUse()) {
+    $zqTradeKeys = ['ZENX_QUOTE_QUESTIONNAIRE_ASK_SIZE',
+        'ZENX_QUOTE_QUESTIONNAIRE_ASK_CURRENT_FLOOR',
+        'ZENX_QUOTE_QUESTIONNAIRE_ASK_INSTALL',
+        'ZENX_QUOTE_INSTALL_SERVICE_AREA',
+        'ZENX_QUOTE_QUESTIONNAIRE_ASK_STAIRS',
+        'ZENX_QUOTE_QUESTIONNAIRE_ASK_TRANSITIONS',
+        'ZENX_QUOTE_QUESTIONNAIRE_ASK_ADDONS', 'ZENX_QUOTE_ADDON_QUESTIONS'];
+    foreach ($zqSections as &$zqSectionRef) {
+        if ($zqSectionRef['id'] === 'popup') {
+            $zqSectionRef['advanced'] = array_merge($zqSectionRef['advanced'],
+                array_values(array_intersect($zqSectionRef['fields'], $zqTradeKeys)));
+            $zqSectionRef['fields'] = array_values(array_diff(
+                $zqSectionRef['fields'], $zqTradeKeys));
+        } elseif (in_array($zqSectionRef['id'], ['area', 'barrier'], true)) {
+            $zqSectionRef['advanced'] = array_merge($zqSectionRef['advanced'],
+                $zqSectionRef['fields']);
+            $zqSectionRef['fields'] = [];
+            $zqSectionRef['help'] .= ' (Flooring shops: these live under Advanced until the flooring questionnaire, area quoting or the vapor-barrier choice is in use.)';
+        }
+    }
+    unset($zqSectionRef);
+}
 $zqPlaced = [];
 foreach ($zqSections as $zqSection) {
     foreach (array_merge($zqSection['fields'], $zqSection['advanced']) as $zqKey) $zqPlaced[$zqKey] = true;
@@ -2025,13 +2097,18 @@ echo zen_draw_hidden_field('securityToken', $_SESSION['securityToken']); ?>
 <input type="hidden" name="line_products_id[]" value="0">
 <input type="hidden" name="line_coverage[]" value="">
 <input type="hidden" name="line_unit_basis[]" value="each">
+<input type="hidden" name="line_attributes[]" value="">
 <small class="zq-line-link"></small></td>
 <td><input type="text" name="line_model[]" class="form-control" autocomplete="off" placeholder="…or by model"></td>
 <td><input type="number" name="line_qty[]" step="any" min="0" class="form-control" value="1"></td>
 <td><input type="number" name="line_area[]" step="any" min="0" class="form-control" placeholder="e.g. 500"></td>
 <td><input type="number" name="line_waste[]" step="any" min="0" max="50" class="form-control" placeholder="5"></td>
 <td><input type="number" name="line_price[]" step="any" min="0" class="form-control"></td>
-<td class="zq-taxable-cell"><input type="checkbox" name="line_taxable[<?php echo $i; ?>]" value="1" checked aria-label="Taxable line"></td>
+<td class="zq-taxable-cell"><input type="checkbox" name="line_taxable[<?php echo $i; ?>]" value="1" checked aria-label="Taxable line">
+<br><label style="font-weight:normal"><small>Service?</small><br>
+<select name="line_service[<?php echo $i; ?>]" class="form-control" aria-label="Service line choice">
+<option value="" selected>Auto</option><option value="1">Service</option><option value="0">Goods</option>
+</select></label></td>
 <td><input type="text" name="line_note[]" class="form-control"></td></tr>
 <?php } ?>
 </tbody></table>
@@ -2441,7 +2518,8 @@ $zqWeightParts = ZenxQuoteManager::lineWeightParts($it,
 <td><input type="text" name="line_name[]" class="form-control" autocomplete="off" placeholder="Start typing to search…" value="<?php echo zq_e($it['products_name']); ?>">
 <input type="hidden" name="line_products_id[]" value="<?php echo (int)$it['products_id']; ?>">
 <input type="hidden" name="line_attributes[]" value="<?php echo zq_e($it['attributes'] ?? ''); ?>">
-<small class="zq-line-link"><?php echo (int)$it['products_id'] > 0 ? 'Catalog #' . (int)$it['products_id'] : ''; ?></small></td>
+<small class="zq-line-link"><?php echo (int)$it['products_id'] > 0 ? 'Catalog #' . (int)$it['products_id'] : ''; ?></small>
+<?php foreach (ZenxQuoteManager::attributeLines($it) as $zqOpt) { ?><br><small class="zq-line-options"><?php echo zq_e($zqOpt); ?></small><?php } ?></td>
 <td><input type="text" name="line_model[]" class="form-control" autocomplete="off" placeholder="…or by model" value="<?php echo zq_e($it['products_model']); ?>">
 <label style="font-weight:normal"><input type="checkbox" name="line_resolve[<?php echo $rowIdx; ?>]" value="1"> link by model</label></td>
 <td><input type="number" name="line_qty[]" step="any" min="0" class="form-control" value="<?php echo zq_e(ZenxQuoteManager::qtyInput($it['qty'])); ?>">
@@ -2453,7 +2531,13 @@ $zqWeightParts = ZenxQuoteManager::lineWeightParts($it,
 <td><input type="number" name="line_price[]" step="any" min="0" class="form-control" value="<?php echo zq_e($it['unit_price']); ?>">
 <?php if (($it['unit_basis'] ?? 'each') === 'carton') { ?><small>per carton</small><?php } ?></td>
 <td class="zq-line-amount"><?php echo $it['products_name'] !== '' ? zq_e(ZenxQuoteManager::money((float)$it['qty'] * (float)$it['unit_price'])) : ''; ?></td>
-<td class="zq-taxable-cell"><input type="checkbox" name="line_taxable[<?php echo $rowIdx; ?>]" value="1"<?php echo ZenxQuoteManager::itemTaxable($it) ? ' checked' : ''; ?> aria-label="Taxable line"></td>
+<td class="zq-taxable-cell"><input type="checkbox" name="line_taxable[<?php echo $rowIdx; ?>]" value="1"<?php echo ZenxQuoteManager::itemTaxable($it) ? ' checked' : ''; ?> aria-label="Taxable line">
+<br><label style="font-weight:normal"><small>Service?</small><br>
+<select name="line_service[<?php echo $rowIdx; ?>]" class="form-control" aria-label="Service line choice">
+<option value=""<?php echo ($it['is_service'] ?? null) === null || ($it['is_service'] ?? '') === '' ? ' selected' : ''; ?>>Auto</option>
+<option value="1"<?php echo !empty($it['is_service']) ? ' selected' : ''; ?>>Service</option>
+<option value="0"<?php echo isset($it['is_service']) && $it['is_service'] !== null && $it['is_service'] !== '' && empty($it['is_service']) ? ' selected' : ''; ?>>Goods</option>
+</select></label></td>
 <td><input type="text" name="line_note[]" class="form-control" value="<?php echo zq_e($it['note'] ?? ''); ?>"><?php if (trim((string)($it["note"] ?? "")) !== "" && ZenxQuoteManager::customerLineNote($it) === "") { ?><small class="text-danger">Hidden from the customer (reads as a staff note)</small><?php } ?></td>
 </tr>
 <?php } ?>
@@ -3812,6 +3896,17 @@ New/draft older than <?php echo (int)$reportAgingDays; ?> days: <strong><?php ec
           } else {
             input.value = '';
           }
+        });
+      Array.prototype.forEach.call(
+        clone.querySelectorAll('select'), function (select) {
+          if (select.name.indexOf('line_service') === 0) {
+            select.name = 'line_service[' + tbody.rows.length + ']';
+            select.value = '';
+          }
+        });
+      Array.prototype.forEach.call(
+        clone.querySelectorAll('.zq-line-options'), function (node) {
+          node.remove();
         });
       delete clone.dataset.zqSnapName;
       delete clone.dataset.zqSnapModel;

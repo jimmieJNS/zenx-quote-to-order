@@ -89,9 +89,57 @@ class ZenxQuoteManager
     {
         global $currencies;
         if (isset($currencies) && is_object($currencies) && method_exists($currencies, 'format')) {
-            return $currencies->format($v);
+            // Zen Cart stores some symbols as HTML entities
+            // (&pound;, &euro;): decode so plain text, the PDF and
+            // the HTML email (which escapes again) all show the
+            // symbol itself, never the entity text.
+            return html_entity_decode((string)$currencies->format($v),
+                ENT_QUOTES, 'UTF-8');
         }
         return '$' . number_format($v, 2);
+    }
+    /** Currency code in use (USD, GBP, ...), '' when unknown. */
+    public static function currencyCode(): string
+    {
+        global $currencies;
+        $code = (string)($_SESSION['currency'] ?? '');
+        if ($code === '' && isset($currencies) && is_object($currencies)
+            && !empty($currencies->currencies) && is_array($currencies->currencies)) {
+            $code = (string)array_key_first($currencies->currencies);
+        }
+        if ($code === '' && defined('DEFAULT_CURRENCY')) {
+            $code = (string)DEFAULT_CURRENCY;
+        }
+        return preg_match('/^[A-Za-z]{3}$/', $code) ? strtoupper($code) : '';
+    }
+    /**
+     * Amount for the built-in PDF fonts (Helvetica, WinAnsi): when
+     * the currency symbol has no glyph there (rupee sign, Polish
+     * zl with its stroke, ...), print the currency code instead of
+     * dropping or mangling the symbol.
+     */
+    public static function pdfMoney(float $v): string
+    {
+        $text = self::money($v);
+        $converted = iconv('UTF-8', 'Windows-1252//IGNORE', $text);
+        if ($converted === false
+            || preg_match('/[^\x00-\x7F]/u', $text)
+            && iconv('Windows-1252', 'UTF-8', $converted) !== $text) {
+            $code = self::currencyCode();
+            if ($code !== '') {
+                return $code . ' ' . number_format($v, 2);
+            }
+        }
+        return $text;
+    }
+    /** Text safe for the PDF fonts: WinAnsi, dashes/quotes folded. */
+    public static function pdfText(string $s): string
+    {
+        $s = html_entity_decode($s, ENT_QUOTES, 'UTF-8');
+        $s = str_replace(["\u{2014}", "\u{2013}", "\u{2022}", "\u{2019}",
+            "\u{201c}", "\u{201d}"], ['-', '-', '-', "'", '"', '"'], $s);
+        $converted = iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s);
+        return $converted === false ? $s : $converted;
     }
     public static function qty($v): string { return rtrim(rtrim(number_format((float)$v, 2), '0'), '.'); }
     /** qty() for <input type=number> values: no thousands
@@ -129,10 +177,27 @@ class ZenxQuoteManager
      */
     private static function hasInternalWording(string $text, bool $lineNote = false): bool
     {
-        if (preg_match('/^\s*(internal|staff)( only| note)?\s*[:\-]|\b(do not send|staff only|internal only)\b/i', $text)) {
-            return true;
+        // Only an explicit staff marker hides text. Ordinary words
+        // must never make a customer line vanish: "profit sharing
+        // kit" is a product and "Please do not send cash." is a
+        // customer instruction. Staff notes belong in the Internal
+        // notes field; a note starting "Internal:" / "Staff:" (or
+        // saying staff/internal only) is still withheld, and the
+        // admin warns on save when a note will be hidden.
+        return (bool)preg_match(
+            '/^\s*(internal|staff)( only| note)?\s*[:\-]|\b(staff only|internal only|do not send (this|to (the )?customer))\b/i',
+            $text);
+    }
+    /** Would this line note / message line be hidden from the customer? */
+    public static function hiddenFromCustomer(string $text, bool $lineNote = false): bool
+    {
+        $clean = self::cleanCustomerText($text, !$lineNote);
+        if ($clean === '') return false;
+        if ($lineNote) return self::hasInternalWording($clean, true);
+        foreach (explode("\n", $clean) as $line) {
+            if (self::hasInternalWording($line)) return true;
         }
-        return $lineNote && preg_match('/\b(our cost|dealer (cost|price)|markup|profit|margin|prior portal)\b/i', $text);
+        return false;
     }
     /** Line note as the customer sees it ('' when it is a staff note). */
     public static function customerLineNote(array $item): string
@@ -151,13 +216,33 @@ class ZenxQuoteManager
         }
         return trim(implode("\n", $kept));
     }
-    /** Service/fee lines never count as boxes, area or freight weight. */
+    /**
+     * Service/fee lines never count as boxes, area or freight
+     * weight. The per-line Service choice in admin (Auto / Service
+     * / Goods) is exact and always wins; Auto falls back to the
+     * name check below for lines staff have not classified.
+     */
+    public static function isServiceLine(array $item): bool
+    {
+        $flag = $item['is_service'] ?? null;
+        if ($flag !== null && $flag !== '') return !empty($flag);
+        return self::isServiceLineName((string)($item['products_name']
+            ?? $item['name'] ?? ''));
+    }
     public static function isServiceLineName(string $name): bool
     {
         $n = strtolower(self::cleanCustomerText($name));
-        // Products such as "Installation Adhesive" or "Tile Repair
-        // Mortar" are goods: only wording that names the work counts.
-        return (bool)preg_match('/\b(labor|labour|demolition|disposal|appliance moving|tariff fee)\b/', $n)
+        // Goods whose names merely contain a work word are not
+        // services: "Labor Law Poster", "Tire Repair" (a kit),
+        // "Garbage Disposal 1/2 HP", "Installation Adhesive".
+        // Only wording that names the work itself counts, and a
+        // size/model suffix means it is a product.
+        if (preg_match('/\b(kit|kits|poster|adhesive|mortar|supplies|supply)\b/', $n)
+            || preg_match('/\d\s*(\/\d+)?\s*(hp|in|inch|"|oz|lb|gal|ct)\b/', $n)) {
+            return false;
+        }
+        return (bool)preg_match('/^(labor|labour|demolition|disposal|appliance moving|tariff fee)\b/', $n)
+            || (bool)preg_match('/\b(labor|labour|demolition|disposal)\s+(fee|charge|service)\b/', $n)
             || (bool)preg_match('/\b(installation|install|demo|repair)(\s+(fee|charge|service))?\s*(\([^)]*\))?$/', $n)
             || (bool)preg_match('/^(installation|installing|install)\s*($|[-:(]|of\b)/', $n)
             || (bool)preg_match('/^demo\s*($|[-:(]|of\b|and\b|existing\b|old\b)/', $n);
@@ -173,6 +258,85 @@ class ZenxQuoteManager
             $has = !$r->EOF;
         }
         return $has;
+    }
+    /** True once the per-line Service choice column exists. */
+    public static function hasServiceColumn(): bool
+    {
+        static $has = null;
+        if ($has === null) {
+            $r = self::q("SHOW COLUMNS FROM " . self::itemsTable()
+                . " LIKE 'is_service'");
+            $has = !$r->EOF;
+        }
+        return $has;
+    }
+    public static function requestsTable(): string
+    {
+        return self::table('requests');
+    }
+    /**
+     * Guest-request rate limit kept in the database (by visitor IP
+     * and by email address), so a fresh session does not reset it.
+     * Each request emails the typed address, so this also caps
+     * mail sent to an address someone else typed. Limit is the
+     * Requests Per Hour setting (default 5, 0 = off).
+     */
+    public static function requestRateLimited(string $email): bool
+    {
+        $limit = (int)self::cfg('REQUEST_LIMIT_PER_HOUR', '5');
+        if ($limit <= 0) return false;
+        self::ensureRequestsTable();
+        $ipHash = hash('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? ''));
+        $r = self::q("SELECT COUNT(*) AS c FROM " . self::requestsTable()
+            . " WHERE date_added > DATE_SUB(NOW(), INTERVAL 1 HOUR)"
+            . " AND (ip_hash = '" . $ipHash . "' OR email = '"
+            . zen_db_input(strtolower(trim($email))) . "')");
+        return !$r->EOF && (int)$r->fields['c'] >= $limit;
+    }
+    public static function recordRequest(string $email): void
+    {
+        if ((int)self::cfg('REQUEST_LIMIT_PER_HOUR', '5') <= 0) return;
+        self::ensureRequestsTable();
+        global $db;
+        $db->Execute("INSERT INTO " . self::requestsTable()
+            . " (ip_hash, email, date_added) VALUES ('"
+            . hash('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? '')) . "','"
+            . zen_db_input(strtolower(trim($email))) . "',NOW())");
+        // Keep the log small: rows older than a day never count.
+        $db->Execute("DELETE FROM " . self::requestsTable()
+            . " WHERE date_added < DATE_SUB(NOW(), INTERVAL 1 DAY)");
+    }
+    private static function ensureRequestsTable(): void
+    {
+        static $done = false;
+        if ($done) return;
+        $done = true;
+        global $db;
+        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::requestsTable() . " (
+            request_id int(11) NOT NULL AUTO_INCREMENT,
+            ip_hash char(64) NOT NULL DEFAULT '',
+            email varchar(255) NOT NULL DEFAULT '',
+            date_added datetime DEFAULT NULL,
+            PRIMARY KEY (request_id),
+            KEY idx_ip (ip_hash, date_added),
+            KEY idx_email (email(191), date_added)
+        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+    }
+    /**
+     * Has this quote's customer link reached the Quote Link
+     * Lifetime setting (days since sent, or since the request when
+     * never sent; 0 = links never expire)?
+     */
+    public static function linkExpired(array $quote): bool
+    {
+        $days = (int)self::cfg('LINK_EXPIRY_DAYS', '180');
+        if ($days <= 0) return false;
+        $basis = trim((string)($quote['sent_date'] ?? ''));
+        if ($basis === '' || $basis === '0000-00-00 00:00:00') {
+            $basis = trim((string)($quote['date_added'] ?? ''));
+        }
+        $time = $basis !== '' ? strtotime($basis) : false;
+        return $time !== false && $time < time() - $days * 86400;
     }
     public static function statuses(): array
     {
@@ -229,7 +393,8 @@ class ZenxQuoteManager
     public static function customerPrefill(int $customerId): array
     {
         $out = ['name' => '', 'email' => '', 'phone' => '', 'company' => '',
-            'street' => '', 'city' => '', 'state' => '', 'zip' => ''];
+            'street' => '', 'city' => '', 'state' => '', 'zip' => '',
+            'country' => ''];
         if ($customerId <= 0) return $out;
         $customers = defined('TABLE_CUSTOMERS') ? TABLE_CUSTOMERS : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'customers');
         $addressBook = defined('TABLE_ADDRESS_BOOK') ? TABLE_ADDRESS_BOOK : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'address_book');
@@ -243,7 +408,10 @@ class ZenxQuoteManager
             . " COALESCE(ab.entry_street_address, '') AS entry_street_address,"
             . " COALESCE(ab.entry_city, '') AS entry_city,"
             . " COALESCE(NULLIF(TRIM(ab.entry_state), ''), z.zone_code, '') AS entry_state,"
-            . " COALESCE(ab.entry_postcode, '') AS entry_postcode"
+            . " COALESCE(ab.entry_postcode, '') AS entry_postcode,"
+            . " COALESCE((SELECT countries_name FROM " . TABLE_COUNTRIES
+            . " WHERE countries_id = ab.entry_country_id LIMIT 1), '')"
+            . " AS entry_country"
             . " FROM " . $customers . " c"
             . " LEFT JOIN " . $addressBook . " ab"
             . " ON ab.address_book_id = c.customers_default_address_id AND ab.customers_id = c.customers_id"
@@ -259,6 +427,7 @@ class ZenxQuoteManager
         $out['city'] = trim((string)($f['entry_city'] ?? ''));
         $out['state'] = trim((string)($f['entry_state'] ?? ''));
         $out['zip'] = trim((string)($f['entry_postcode'] ?? ''));
+        $out['country'] = trim((string)($f['entry_country'] ?? ''));
         return $out;
     }
 
@@ -349,7 +518,9 @@ class ZenxQuoteManager
         while (!$r->EOF) {
             $p = $r->fields;
             $info = self::areaInfo($p);
-            $catalogPrice = round(max(0.0, (float)$p['products_price']), 2);
+            // Sale/special/group price, not the bare list price.
+            $catalogPrice = round(max(0.0,
+                self::startingPrice((int)$p['products_id'])), 2);
             $coverage = (float)$info['coverage'];
             $unitBasis = 'each';
             $unitPrice = $catalogPrice;
@@ -890,6 +1061,37 @@ class ZenxQuoteManager
             ]);
         }
         return ['version' => 1, 'name' => 'Flooring questionnaire', 'questions' => $questions];
+    }
+
+    /**
+     * Is this shop using the flooring questionnaire (preset or
+     * flooring questions switched on)? Trade-specific settings
+     * (area, vapor barrier, stairs, transitions...) are tucked
+     * into Advanced for other shops instead of cluttering their
+     * settings page; nothing is hidden from search.
+     */
+    public static function flooringFormInUse(): bool
+    {
+        if (self::cfg('AREA_ENABLED', 'false') === 'true'
+            || self::cfg('BARRIER_ENABLED', 'false') === 'true') {
+            return true;
+        }
+        foreach (['size', 'current_floor', 'install', 'stairs',
+                  'transitions'] as $key) {
+            if (self::questionnaireAsk($key)) return true;
+        }
+        $definition = self::formDefinition();
+        if (stripos((string)($definition['name'] ?? ''), 'flooring') !== false) {
+            return true;
+        }
+        foreach ((array)($definition['questions'] ?? []) as $question) {
+            if (in_array((string)($question['type'] ?? ''),
+                ['room_size', 'stairs', 'transitions'], true)
+                && !empty($question['enabled'])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Built-in presets a shop can apply in the form builder. */
@@ -2286,9 +2488,13 @@ class ZenxQuoteManager
                 elseif ($ext === 'gif') $stored = imagegif($image, $dest);
             }
         }
-        if (!$stored) $stored = @move_uploaded_file($file['tmp_name'], $dest);
         if (!$stored || !file_exists($dest)) {
-            return ['', '', 'The photo could not be saved. Please send the request without a photo.'];
+            // Never store the file exactly as sent: it can carry
+            // camera location data (EXIF) the customer did not mean
+            // to share. Re-encoding above strips it; when the
+            // server cannot re-encode, refuse the photo instead.
+            @unlink($dest);
+            return ['', '', 'That photo could not be processed on this server. Please send the request without a photo, or try a JPG or PNG.'];
         }
         @chmod($dest, 0644);
         $original = substr(basename((string)($file['name'] ?? 'photo.' . $ext)), 0, 255);
@@ -2417,7 +2623,7 @@ class ZenxQuoteManager
     public static function areaContext(array $it): string
     {
         $area = (float)($it['area_sqft'] ?? 0);
-        if ($area <= 0 || self::isServiceLineName((string)($it['products_name'] ?? ''))) return '';
+        if ($area <= 0 || self::isServiceLine($it)) return '';
         $coverage = (float)($it['coverage_sqft'] ?? 0);
         $waste = (float)($it['waste_percent'] ?? 0);
         $basis = (string)($it['unit_basis'] ?? 'each');
@@ -2561,7 +2767,7 @@ class ZenxQuoteManager
         foreach ($items as $it) {
             $qty = (float)($it['qty'] ?? 0);
             if ($qty <= 0 || trim((string)($it['products_name'] ?? '')) === '') continue;
-            if (self::isServiceLineName((string)$it['products_name'])) continue;
+            if (self::isServiceLine($it)) continue;
             $anyLine = true;
             $basis = (string)($it['unit_basis'] ?? 'each');
             $coverage = max(0.0, (float)($it['coverage_sqft'] ?? 0));
@@ -2881,7 +3087,8 @@ class ZenxQuoteManager
         $applicable = self::barrierEnabled() && $triggerLines > 0;
         $neededQty = ($applicable && $flooringSqft > 0 && $coverage > 0)
             ? (int)ceil($flooringSqft / $coverage - 1e-9) : 0;
-        $unitPrice = $product ? round((float)$product['products_price'], 2) : 0.0;
+        $unitPrice = $product ? round(self::startingPrice(
+            (int)$product['products_id']), 2) : 0.0;
         $productActive = $product && (int)($product['products_status'] ?? 0) === 1;
         $addAmount = round($neededQty * $unitPrice, 2);
         // Tax delta of adding (exempt = $0; auto = rate; manual =
@@ -3389,14 +3596,17 @@ class ZenxQuoteManager
      */
     public static function isLaborLineName(string $name): bool
     {
+        // Starting guess for the Taxable tick only (staff can always
+        // re-tick): "Labor Law Poster" is a taxable product, not
+        // labor. Only wording that names the work counts.
         $n = strtolower(trim($name));
         if ($n === '') return false;
-        if (preg_match('/\b(kit|kits|supplies|supply|materials?|products?)\b/', $n)) {
-            return (bool)preg_match('/\b(labor|labour)\b/', $n)
-                && !preg_match('/\b(kit|kits|supplies|supply)\b/', $n);
+        if (preg_match('/\b(kit|kits|poster|adhesive|mortar|supplies|supply|materials?|products?)\b/', $n)) {
+            return false;
         }
-        if (preg_match('/\b(labor|labour)\b/', $n)) return true;
-        return (bool)preg_match('/^(installation|installing|install)\b/', $n);
+        if (preg_match('/^(labor|labour)\b/', $n)) return true;
+        if (preg_match('/\b(labor|labour)\s+(fee|charge|service)\b/', $n)) return true;
+        return (bool)preg_match('/^(installation|installing|install)\s*($|[-:(]|of\b)/', $n);
     }
     /** Is this quote line in the taxable base? */
     public static function itemTaxable(array $item): bool
@@ -3577,6 +3787,9 @@ class ZenxQuoteManager
         if (!$fromAdmin && self::cfg('REQUIRE_PHONE', 'false') === 'true' && trim((string)($data['phone'] ?? '')) === '') {
             return [null, 'Please enter a phone number so we can reach you about this quote.'];
         }
+        if (!$fromAdmin && self::requestRateLimited($email)) {
+            return [null, 'You have sent several quote requests already. Please call or email us and we will help right away.'];
+        }
         $clean = [];
         foreach ($lines as $line) {
             $qty = (float)($line['qty'] ?? 0);
@@ -3595,7 +3808,12 @@ class ZenxQuoteManager
                 if (!$p) continue;
                 if ($pname === '') $pname = (string)$p['products_name'];
                 if ($model === '') $model = (string)$p['products_model'];
-                $catalogPrice = (float)$p['products_price'];
+                // Starting price includes sale/special/group price
+                // and the chosen options, so staff are not quoted
+                // the bare base price for a size/color they were
+                // never shown. Staff still confirm every price.
+                $catalogPrice = self::startingPrice($pid,
+                    $line['attributes'] ?? '');
                 $info = self::areaInfo($p);
                 // A popup form without the room-size question (built
                 // in the form builder for non-flooring shops) quotes
@@ -3650,7 +3868,11 @@ class ZenxQuoteManager
                 'qty' => $qty, 'unit_price' => round($price, 2),
                 'area_sqft' => round($areaSqft, 2), 'coverage_sqft' => round($coverage, 2),
                 'waste_percent' => round($waste, 2), 'unit_basis' => $unitBasis,
-                'attributes' => substr((string)($line['attributes'] ?? ''), 0, 2000),
+                'attributes' => substr(self::encodeAttributes(
+                    $line['attributes'] ?? ''), 0, 4000),
+                'is_service' => array_key_exists('is_service', $line)
+                    && $line['is_service'] !== null && $line['is_service'] !== ''
+                    ? (!empty($line['is_service']) ? 1 : 0) : null,
                 'note' => substr(trim((string)($line['note'] ?? '')), 0, 255)];
         }
         if ($clean === []) return [null, 'Please add at least one item to quote.'];
@@ -3673,6 +3895,10 @@ class ZenxQuoteManager
                 $questionnaireData['state'] = $address['state'];
                 $questionnaireData['delivery_state'] = $address['state'];
                 $questionnaireData['zip'] = $address['zip'];
+                if (trim((string)($data['delivery_address']['country'] ?? '')) !== '') {
+                    $questionnaireData['country'] = substr(trim(
+                        (string)$data['delivery_address']['country']), 0, 64);
+                }
             }
         }
         if ($fromAdmin && !isset($questionnaireData['source'])) $questionnaireData['source'] = 'admin';
@@ -3719,6 +3945,7 @@ class ZenxQuoteManager
                     . ", tax_override = " . $taxOverrideFlag : '')
             . " WHERE quote_id = " . $quoteId);
         self::refreshTotals($quoteId);
+        if (!$fromAdmin) self::recordRequest($email);
         self::addHistory($quoteId, $status, $fromAdmin ? 'Quote created in admin.' : 'Quote request received.', 0);
         $quote = self::getQuote($quoteId);
         if (!$fromAdmin) {
@@ -3843,7 +4070,7 @@ class ZenxQuoteManager
                 if (!isset($scored[$pid]) || $score > $scored[$pid]['score']) {
                     $scored[$pid] = ['score' => $score, 'products_id' => $pid,
                         'model' => (string)$f['products_model'], 'name' => $name,
-                        'price' => (float)$f['products_price']];
+                        'price' => self::startingPrice($pid)];
                 }
             }
             $r->MoveNext();
@@ -3901,10 +4128,14 @@ class ZenxQuoteManager
         $taxable = array_key_exists('taxable', $c)
             ? (!empty($c['taxable']) ? 1 : 0)
             : (self::isLaborLineName((string)($c['name'] ?? '')) ? 0 : 1);
+        $service = array_key_exists('is_service', $c)
+            && $c['is_service'] !== null && $c['is_service'] !== ''
+            ? (!empty($c['is_service']) ? '1' : '0') : 'NULL';
         $db->Execute("INSERT INTO " . self::itemsTable()
             . " (quote_id, products_id, products_model, products_name, qty, unit_price,"
             . " area_sqft, coverage_sqft, waste_percent, unit_basis, attributes, note"
-            . (self::hasTaxItemColumn() ? ", taxable" : '') . ")"
+            . (self::hasTaxItemColumn() ? ", taxable" : '')
+            . (self::hasServiceColumn() ? ", is_service" : '') . ")"
             . " VALUES (" . $quoteId . "," . (int)($c['products_id'] ?? 0) . ",'"
             . zen_db_input(substr((string)($c['model'] ?? ''), 0, 64)) . "','"
             . zen_db_input(substr((string)($c['name'] ?? ''), 0, 255)) . "',"
@@ -3913,9 +4144,10 @@ class ZenxQuoteManager
             . round(max(0.0, (float)($c['coverage_sqft'] ?? 0)), 2) . ","
             . round(max(0.0, min(50.0, (float)($c['waste_percent'] ?? 0))), 2) . ",'"
             . zen_db_input(in_array(($c['unit_basis'] ?? 'each'), ['each', 'carton', 'sqft'], true) ? $c['unit_basis'] : 'each') . "','"
-            . zen_db_input(substr((string)($c['attributes'] ?? ''), 0, 2000)) . "','"
+            . zen_db_input(substr(self::encodeAttributes($c['attributes'] ?? ''), 0, 4000)) . "','"
             . zen_db_input(substr((string)($c['note'] ?? ''), 0, 255)) . "'"
-            . (self::hasTaxItemColumn() ? "," . $taxable : '') . ")");
+            . (self::hasTaxItemColumn() ? "," . $taxable : '')
+            . (self::hasServiceColumn() ? "," . $service : '') . ")");
     }
     public static function getQuote(int $quoteId): ?array
     {
@@ -4039,7 +4271,9 @@ class ZenxQuoteManager
                 'model' => $it['products_model'], 'qty' => (float)$it['qty'],
                 'unit_price' => (float)$it['unit_price'], 'area_sqft' => (float)($it['area_sqft'] ?? 0),
                 'coverage_sqft' => (float)($it['coverage_sqft'] ?? 0), 'waste_percent' => (float)($it['waste_percent'] ?? 0),
+                'unit_basis' => (string)($it['unit_basis'] ?? 'each'),
                 'attributes' => $it['attributes'], 'note' => $it['note'],
+                'is_service' => $it['is_service'] ?? null,
                 'taxable' => self::itemTaxable($it) ? 1 : 0];
         }
         [$new, $err] = self::createRequest([
@@ -4412,6 +4646,10 @@ class ZenxQuoteManager
                     : '<div style="width:54px;height:54px;background:#eef1f5;'
                         . 'border:1px solid #dde3ea;border-radius:4px"></div>';
                 $sub = '';
+                foreach (self::attributeLines($it) as $optionLine) {
+                    $sub .= '<div style="font-size:12px;color:#555;margin-top:3px">'
+                        . self::e($optionLine) . '</div>';
+                }
                 $ctx = self::areaContext($it);
                 if ($ctx !== '') {
                     $sub .= '<div style="font-size:12px;color:#555;margin-top:3px">'
@@ -4675,14 +4913,11 @@ class ZenxQuoteManager
         [, $ar, $ag, $ab] = self::docAccent();
         $accent = round($ar, 3) . ' ' . round($ag, 3) . ' ' . round($ab, 3);
         $esc = static function (string $s): string {
-            $s = str_replace(["\u2014", "\u2013", "\u2022", "\u2019", "\u201c", "\u201d"],
-                ['-', '-', '-', "'", '"', '"'], $s);
-            $s = iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s);
-            return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], (string)$s);
+            return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'],
+                self::pdfText($s));
         };
         $width = static function (string $s, float $size, bool $bold = false): float {
-            return strlen(iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s) ?: $s)
-                * $size * ($bold ? 0.56 : 0.52);
+            return strlen(self::pdfText($s)) * $size * ($bold ? 0.56 : 0.52);
         };
         $cmds = [];
         $text = static function (float $x, float $y, float $size, bool $bold,
@@ -4869,7 +5104,9 @@ class ZenxQuoteManager
     /** Attach the check + credit-card authorization forms to the sent quote email? */
     public static function attachPaymentForms(): bool
     {
-        return self::cfg('ATTACH_PAYMENT_FORMS', 'true') === 'true'
+        // Default off: the card form asks for card details on
+        // paper, so a shop turns this on deliberately.
+        return self::cfg('ATTACH_PAYMENT_FORMS', 'false') === 'true'
             && method_exists(self::class, 'paymentFormPdf');
     }
 
@@ -4916,6 +5153,9 @@ class ZenxQuoteManager
                 . ' @ ' . self::money((float)$it['unit_price'])
                 . ($unitLabel !== '' ? '/' . trim(str_replace('cartons', 'carton', $unitLabel)) : '')
                 . ' = ' . self::money((float)$it['qty'] * (float)$it['unit_price']);
+            foreach (self::attributeLines($it) as $optionLine) {
+                $lines[] = '  ' . $optionLine;
+            }
             $ctx = self::areaContext($it);
             if ($ctx !== '') $lines[] = '  ' . $ctx;
             $note = self::customerLineNote($it);
@@ -5380,14 +5620,12 @@ class ZenxQuoteManager
         $store = defined('STORE_NAME') ? (string)STORE_NAME : 'Store';
         $t = self::totals($quote, self::items((int)$quote['quote_id']));
         $isCheck = $kind !== 'credit_card';
-        $amount = self::money($isCheck ? $t['due_now'] : $t['due_now_with_fee']);
+        $amount = self::pdfMoney($isCheck ? $t['due_now'] : $t['due_now_with_fee']);
         $title = $isCheck ? 'CHECK AUTHORIZATION' : 'CREDIT CARD AUTHORIZATION';
         $cmds = [];
         $text = static function ($x, $y, $size, $bold, $str) use (&$cmds) {
-            $str = str_replace(["\u2014", "\u2013", "\u2022", "\u2019"],
-                ['-', '-', '-', "'"], (string)$str);
             $str = str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'],
-                iconv('UTF-8', 'Windows-1252//TRANSLIT', $str) ?: $str);
+                self::pdfText((string)$str));
             $cmds[] = 'BT /' . ($bold ? 'F2' : 'F1') . ' ' . $size
                 . ' Tf ' . $x . ' ' . $y . ' Td (' . $str . ') Tj ET';
         };
@@ -5415,11 +5653,11 @@ class ZenxQuoteManager
             ['Amount authorized', $amount . '  (' . $t['terms_label'] . ')'],
         ];
         if ($t['balance'] > 0) {
-            $fields[] = [$t['balance_label'], self::money($t['balance'])];
+            $fields[] = [$t['balance_label'], self::pdfMoney($t['balance'])];
         }
         if (!$isCheck && $t['fee_percent'] > 0) {
             $fields[] = ['Includes service fee', self::qty($t['fee_percent']) . '% = '
-                . self::money($t['fee_due'])];
+                . self::pdfMoney($t['fee_due'])];
         }
         [, $ar, $ag, $ab] = self::docAccent();
         $accentCmd = round($ar, 3) . ' ' . round($ag, 3) . ' ' . round($ab, 3) . ' rg';
@@ -5436,7 +5674,9 @@ class ZenxQuoteManager
             $blank = ['Bank name', 'Name on account', 'Routing number', 'Account number',
                 'Check number (from voided check)'];
         } else {
-            $blank = ['Name on card', 'Card number', 'Expiration (MM/YY)', 'Security code',
+            // No security-code field: card rules forbid keeping it
+            // after approval, and a paper form would keep it.
+            $blank = ['Name on card', 'Card number', 'Expiration (MM/YY)',
                 'Billing ZIP'];
         }
         foreach ($blank as $label) {
@@ -5462,8 +5702,8 @@ class ZenxQuoteManager
             . '/Resources << /Font << /F1 4 0 R /F2 5 0 R >> '
             . ($logo !== null ? '/XObject << /Im1 7 0 R >> ' : '')
             . '>> /Contents 6 0 R >>';
-        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
-        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
         $objs[] = '<< /Length ' . strlen($stream) . " >>\nstream\n" . $stream . "\nendstream";
         if ($logo !== null) {
             $objs[] = '<< /Type /XObject /Subtype /Image /Width ' . $logo[1]
@@ -6054,7 +6294,11 @@ class ZenxQuoteManager
         }
         $kind = ((string)$quote['status'] === 'expired' || self::isExpired($quote))
             ? 'expired' : 'reminder';
-        self::emailCustomer($quote, $kind, '', true);
+        if (!self::emailCustomer($quote, $kind, '', true)) {
+            return [false, 'The reminder email could not be sent to '
+                . $quote['customer_email'] . ' — nothing was emailed. '
+                . 'Check the store email settings, then try again.'];
+        }
         if (self::hasReminderSchema()) {
             self::logReminder($quote, 'manual', 'manual', $adminId);
         }
@@ -6131,8 +6375,13 @@ class ZenxQuoteManager
         // exact amount due so checkout charges the quote, not catalog drift.
         $_SESSION['cart']->reset(true);
         $priceMap = [];
+        // Add up lines for the same product with the same options
+        // first: add_cart() replaces the quantity of a line already
+        // in the cart instead of adding to it, so two rooms of the
+        // same floor would otherwise order only the second room.
+        $cartLines = [];
         foreach ($items as $it) {
-            $attrs = self::decodeAttributes($it['attributes']);
+            $attrs = self::cartAttributes($it['attributes'] ?? '');
             $cartQty = (float)$it['qty'];
             $cartPrice = (float)$it['unit_price'];
             // Carton lines priced from a per-sq-ft catalog: the cart
@@ -6143,8 +6392,17 @@ class ZenxQuoteManager
                 $cartQty = round((float)$it['qty'] * (float)$it['coverage_sqft'], 2);
                 $cartPrice = round((float)$it['unit_price'] / (float)$it['coverage_sqft'], 4);
             }
-            $_SESSION['cart']->add_cart((int)$it['products_id'], $cartQty, $attrs, false);
+            $key = (int)$it['products_id'] . '|' . json_encode($attrs);
+            if (!isset($cartLines[$key])) {
+                $cartLines[$key] = ['products_id' => (int)$it['products_id'],
+                    'qty' => 0.0, 'attrs' => $attrs];
+            }
+            $cartLines[$key]['qty'] += $cartQty;
             $priceMap[(int)$it['products_id']] = $cartPrice;
+        }
+        foreach ($cartLines as $cartLine) {
+            $_SESSION['cart']->add_cart($cartLine['products_id'],
+                $cartLine['qty'], $cartLine['attrs'], false);
         }
         $t = self::totals($quote, $items);
         $_SESSION['zenx_quote_checkout'] = [
@@ -6212,7 +6470,10 @@ class ZenxQuoteManager
             }
         }
         if (!isset($session['cart']) || $session['cart'] !== self::cartSnapshot()) {
-            return 'Your cart changed, so the quoted price no longer applies. To pay your quote, open your quote link and accept it again.';
+            return 'Your cart changed, so the quoted price no longer applies. '
+                . 'If you just logged in, items saved in your account cart may '
+                . 'have been added to it. To pay your quote, open your quote '
+                . 'link and accept it again.';
         }
         return '';
     }
@@ -6386,7 +6647,8 @@ class ZenxQuoteManager
             . ($t['payment_method'] !== '' ? ' paying by ' . $t['payment_label'] : '')
             . ($t['fee_applies'] ? ' including ' . self::qty($t['fee_percent']) . '% service fee ' . self::money($t['fee_full']) : '')
             . '; ' . lcfirst($t['terms_label']) . ' ' . self::money($t['due_now_payable'])
-            . ($t['balance'] > 0 ? ', ' . lcfirst($t['balance_label']) . ' ' . self::money($t['balance']) : '') . '.';
+            . ($t['balance'] > 0 ? ', ' . lcfirst($t['balance_label']) . ' ' . self::money($t['balance'])
+                . ' (order total is the full quote total; the balance is still owed)' : '') . '.';
         $db->Execute("INSERT INTO " . TABLE_ORDERS_STATUS_HISTORY
             . " (orders_id, orders_status_id, date_added, customer_notified, comments) VALUES ("
             . $orderId . "," . self::newOrderStatus() . ",NOW(),0,'" . zen_db_input($comment) . "')");
@@ -6408,9 +6670,44 @@ class ZenxQuoteManager
         if ($address['street'] === '' && (int)$quote['customers_id'] > 0) {
             $address = self::customerPrefill((int)$quote['customers_id']);
         }
+        // The customer's own country when they gave one (quote
+        // form country field, or their account address), else the
+        // store's country. A customer abroad must not get an order
+        // addressed to the store's country.
+        $countryName = trim((string)($answers['country'] ?? ''));
         $country = defined('STORE_COUNTRY') ? (int)STORE_COUNTRY : 223;
-        $r = self::q("SELECT countries_name, address_format_id FROM " . TABLE_COUNTRIES
-            . " WHERE countries_id = " . $country . " LIMIT 1");
+        $r = null;
+        if ($countryName !== '') {
+            $r = self::q("SELECT countries_name, address_format_id FROM "
+                . TABLE_COUNTRIES . " WHERE countries_name = '"
+                . zen_db_input($countryName) . "'"
+                . " OR countries_iso_code_2 = '"
+                . zen_db_input(strtoupper(substr($countryName, 0, 2))) . "'"
+                . " OR countries_iso_code_3 = '"
+                . zen_db_input(strtoupper(substr($countryName, 0, 3))) . "'"
+                . " LIMIT 1");
+            if ($r->EOF) $r = null;
+        }
+        if ($r === null && (int)$quote['customers_id'] > 0) {
+            $addressBook = defined('TABLE_ADDRESS_BOOK')
+                ? TABLE_ADDRESS_BOOK
+                : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'address_book');
+            $customers = defined('TABLE_CUSTOMERS') ? TABLE_CUSTOMERS
+                : ((defined('DB_PREFIX') ? DB_PREFIX : '') . 'customers');
+            $r = self::q("SELECT c.countries_name, c.address_format_id FROM "
+                . $customers . " cu JOIN " . $addressBook . " ab"
+                . " ON ab.address_book_id = cu.customers_default_address_id"
+                . " JOIN " . TABLE_COUNTRIES . " c"
+                . " ON c.countries_id = ab.entry_country_id"
+                . " WHERE cu.customers_id = " . (int)$quote['customers_id']
+                . " LIMIT 1");
+            if ($r->EOF) $r = null;
+        }
+        if ($r === null) {
+            $r = self::q("SELECT countries_name, address_format_id FROM "
+                . TABLE_COUNTRIES . " WHERE countries_id = " . $country
+                . " LIMIT 1");
+        }
         return [
             'street' => (string)($address['street'] ?? ''),
             'city' => (string)($address['city'] ?? ''),
@@ -6427,39 +6724,238 @@ class ZenxQuoteManager
     }
 
     /**
-     * Stored product options as option id => value id. The admin form
-     * sanitizer saves the JSON with &quot; entities, so decode first.
+     * Stored product options, normalized to
+     * option id => list of ['value' => value id, 'text' => typed text].
+     * Accepts every shape older versions saved: option => value id,
+     * option => [value ids], checkbox keys "option_chkValue", and
+     * the current {"options": {...}, "values": {option: text}}.
+     * The admin form sanitizer saves JSON with &quot; entities, so
+     * decode first.
      */
+    public static function normalizeAttributes($raw): array
+    {
+        if (is_string($raw)) {
+            $text = trim($raw);
+            for ($i = 0; $i < 3 && strpos($text, '&') !== false; $i++) {
+                $text = html_entity_decode($text, ENT_QUOTES, 'UTF-8');
+            }
+            $decoded = json_decode($text, true);
+            $raw = is_array($decoded) ? $decoded : [];
+        }
+        if (!is_array($raw)) return [];
+        $texts = [];
+        if (isset($raw['options']) && is_array($raw['options'])) {
+            foreach ((array)($raw['values'] ?? []) as $option => $value) {
+                if (is_scalar($value)) $texts[(int)$option] = (string)$value;
+            }
+            $raw = $raw['options'];
+        }
+        $textId = defined('PRODUCTS_OPTIONS_VALUES_TEXT_ID')
+            ? (int)PRODUCTS_OPTIONS_VALUES_TEXT_ID : 0;
+        $out = [];
+        foreach ($raw as $option => $value) {
+            if (is_string($option)
+                && preg_match('/^(\d+)_chk(\d+)$/', $option, $m)) {
+                $option = (int)$m[1];
+                $value = (int)$m[2];
+            }
+            $option = (int)$option;
+            if ($option <= 0) continue;
+            foreach (is_array($value) ? $value : [$value] as $one) {
+                if (is_array($one)) {
+                    $text = (string)($one['text'] ?? '');
+                    $one = $one['value'] ?? 0;
+                } else {
+                    $text = '';
+                }
+                $one = (int)$one;
+                if ($one <= 0 && $text === '') continue;
+                if ($text === '' && isset($texts[$option])
+                    && ($one === $textId || $textId === 0)) {
+                    $text = $texts[$option];
+                }
+                $entry = ['value' => $one, 'text' => $text];
+                if (!in_array($entry, $out[$option] ?? [], true)) {
+                    $out[$option][] = $entry;
+                }
+            }
+        }
+        // Typed text whose option entry was lost in an old save.
+        foreach ($texts as $option => $text) {
+            if ($text !== '' && empty($out[$option])) {
+                $out[$option][] = ['value' => $textId, 'text' => $text];
+            }
+        }
+        ksort($out);
+        return $out;
+    }
+
+    /** Stored options as JSON in the current shape ('' when none). */
+    public static function encodeAttributes($raw): string
+    {
+        $normalized = self::normalizeAttributes($raw);
+        if ($normalized === []) return '';
+        $options = [];
+        $values = [];
+        foreach ($normalized as $option => $entries) {
+            $ids = [];
+            foreach ($entries as $entry) {
+                $ids[] = $entry['value'];
+                if ($entry['text'] !== '') $values[$option] = $entry['text'];
+            }
+            $options[$option] = count($ids) === 1 ? $ids[0] : $ids;
+        }
+        $payload = ['options' => $options];
+        if ($values !== []) $payload['values'] = $values;
+        return (string)json_encode($payload);
+    }
+
+    /**
+     * Options in the shape a product page posts them, which is what
+     * the cart's add_cart() expects: checkboxes as a list under the
+     * option id, typed text under TEXT_PREFIX . option id.
+     */
+    public static function cartAttributes($raw): array
+    {
+        $prefix = defined('TEXT_PREFIX') ? (string)TEXT_PREFIX : 'txt_';
+        $out = [];
+        foreach (self::normalizeAttributes($raw) as $option => $entries) {
+            $ids = [];
+            foreach ($entries as $entry) {
+                if ($entry['text'] !== '') {
+                    $out[$prefix . $option] = $entry['text'];
+                } elseif ($entry['value'] > 0) {
+                    $ids[] = $entry['value'];
+                }
+            }
+            if ($ids !== []) {
+                $out[$option] = count($ids) === 1 ? $ids[0] : $ids;
+            }
+        }
+        return $out;
+    }
+
+    /** Back-compat: option id => first value id. */
     public static function decodeAttributes($raw): array
     {
-        $text = trim((string)$raw);
-        for ($i = 0; $i < 3 && strpos($text, '&') !== false; $i++) {
-            $text = html_entity_decode($text, ENT_QUOTES, 'UTF-8');
+        $out = [];
+        foreach (self::normalizeAttributes($raw) as $option => $entries) {
+            $out[$option] = $entries[0]['value'] ?? 0;
         }
-        $decoded = json_decode($text, true);
-        return is_array($decoded) ? $decoded : [];
+        return $out;
+    }
+
+    /**
+     * Chosen options as display lines, e.g.
+     * ["Size: Large", "Engraving: Happy birthday"].
+     * Names come from the catalog; typed text is shown as typed.
+     */
+    public static function attributeLines(array $item): array
+    {
+        $chosen = self::normalizeAttributes($item['attributes'] ?? '');
+        if ($chosen === []) return [];
+        $lang = (int)($_SESSION['languages_id'] ?? 1);
+        $lines = [];
+        foreach ($chosen as $option => $entries) {
+            $r = self::q("SELECT products_options_name FROM "
+                . TABLE_PRODUCTS_OPTIONS
+                . " WHERE products_options_id = " . $option
+                . " AND language_id = " . $lang . " LIMIT 1");
+            $optionName = $r->EOF ? 'Option ' . $option
+                : self::cleanCustomerText($r->fields['products_options_name']);
+            foreach ($entries as $entry) {
+                if ($entry['text'] !== '') {
+                    $lines[] = $optionName . ': ' . $entry['text'];
+                    continue;
+                }
+                $r = self::q("SELECT products_options_values_name FROM "
+                    . TABLE_PRODUCTS_OPTIONS_VALUES
+                    . " WHERE products_options_values_id = " . $entry['value']
+                    . " AND language_id = " . $lang . " LIMIT 1");
+                $valueName = $r->EOF ? '#' . $entry['value']
+                    : self::cleanCustomerText(
+                        $r->fields['products_options_values_name']);
+                $lines[] = $optionName . ': ' . $valueName;
+            }
+        }
+        return $lines;
+    }
+
+    /**
+     * Catalog starting price for a line, including its chosen
+     * options and any sale/special/group price Zen Cart would
+     * charge. Staff still confirm the quoted price.
+     */
+    public static function startingPrice(int $productsId, $attributes = ''): float
+    {
+        $product = self::productRow($productsId);
+        if (!$product) return 0.0;
+        $price = (float)$product['products_price'];
+        if (function_exists('zen_get_products_actual_price')) {
+            $actual = zen_get_products_actual_price($productsId);
+            if ($actual !== false && $actual !== null
+                && ((float)$actual > 0 || $price <= 0)) {
+                $price = (float)$actual;
+            }
+        } elseif (function_exists('zen_get_products_special_price')) {
+            $special = zen_get_products_special_price($productsId);
+            if ($special !== false && $special !== null) {
+                $price = min($price, (float)$special);
+            }
+        }
+        $chosen = self::normalizeAttributes($attributes);
+        if ($chosen !== [] && defined('TABLE_PRODUCTS_ATTRIBUTES')) {
+            foreach ($chosen as $option => $entries) {
+                foreach ($entries as $entry) {
+                    if ($entry['value'] <= 0) continue;
+                    $r = self::q("SELECT options_values_price, price_prefix"
+                        . " FROM " . TABLE_PRODUCTS_ATTRIBUTES
+                        . " WHERE products_id = " . $productsId
+                        . " AND options_id = " . $option
+                        . " AND options_values_id = " . $entry['value']
+                        . " LIMIT 1");
+                    if ($r->EOF) continue;
+                    $delta = (float)$r->fields['options_values_price'];
+                    $price += (($r->fields['price_prefix'] ?? '+') === '-')
+                        ? -$delta : $delta;
+                }
+            }
+        }
+        return round(max(0.0, $price), 2);
     }
 
     /** Copy a quoted line's chosen product options onto the order. */
     private static function addOrderAttributes(int $orderId, int $orderProductId, array $item): void
     {
         global $db;
-        $chosen = self::decodeAttributes($item['attributes'] ?? '');
-        foreach ($chosen as $option => $value) {
-            $r = self::q("SELECT po.products_options_name, pov.products_options_values_name"
-                . " FROM " . TABLE_PRODUCTS_OPTIONS . " po, " . TABLE_PRODUCTS_OPTIONS_VALUES . " pov"
-                . " WHERE po.products_options_id = " . (int)$option
-                . " AND pov.products_options_values_id = " . (int)$value
-                . " AND pov.language_id = po.language_id"
-                . " AND po.language_id = " . (int)($_SESSION['languages_id'] ?? 1) . " LIMIT 1");
+        $lang = (int)($_SESSION['languages_id'] ?? 1);
+        foreach (self::normalizeAttributes($item['attributes'] ?? '')
+            as $option => $entries) {
+            $r = self::q("SELECT products_options_name FROM "
+                . TABLE_PRODUCTS_OPTIONS
+                . " WHERE products_options_id = " . $option
+                . " AND language_id = " . $lang . " LIMIT 1");
             if ($r->EOF) continue;
-            $db->Execute("INSERT INTO " . TABLE_ORDERS_PRODUCTS_ATTRIBUTES
-                . " (orders_id, orders_products_id, products_options, products_options_values,"
-                . " options_values_price, price_prefix, products_options_id, products_options_values_id, products_prid)"
-                . " VALUES (" . $orderId . "," . $orderProductId . ",'"
-                . zen_db_input((string)$r->fields['products_options_name']) . "','"
-                . zen_db_input((string)$r->fields['products_options_values_name']) . "',0,'+',"
-                . (int)$option . "," . (int)$value . ",'" . (int)$item['products_id'] . "')");
+            $optionName = (string)$r->fields['products_options_name'];
+            foreach ($entries as $entry) {
+                $valueName = $entry['text'];
+                if ($valueName === '') {
+                    $r = self::q("SELECT products_options_values_name FROM "
+                        . TABLE_PRODUCTS_OPTIONS_VALUES
+                        . " WHERE products_options_values_id = " . $entry['value']
+                        . " AND language_id = " . $lang . " LIMIT 1");
+                    if ($r->EOF) continue;
+                    $valueName = (string)$r->fields['products_options_values_name'];
+                }
+                $db->Execute("INSERT INTO " . TABLE_ORDERS_PRODUCTS_ATTRIBUTES
+                    . " (orders_id, orders_products_id, products_options, products_options_values,"
+                    . " options_values_price, price_prefix, products_options_id, products_options_values_id, products_prid)"
+                    . " VALUES (" . $orderId . "," . $orderProductId . ",'"
+                    . zen_db_input($optionName) . "','"
+                    . zen_db_input($valueName) . "',0,'+',"
+                    . $option . "," . $entry['value'] . ",'"
+                    . (int)$item['products_id'] . "')");
+            }
         }
     }
 
@@ -6500,21 +6996,17 @@ class ZenxQuoteManager
         if ($orderId <= 0) return 0;
         $items = self::items((int)$quote['quote_id']);
         if ($items === []) return 0;
-        $existing = [];
-        $r = self::q("SELECT products_id, COUNT(*) AS c FROM " . TABLE_ORDERS_PRODUCTS
-            . " WHERE orders_id = " . $orderId . " GROUP BY products_id");
-        while (!$r->EOF) {
-            $existing[(int)$r->fields['products_id']] = (int)$r->fields['c'];
-            $r->MoveNext();
-        }
+        // Only fill an order that has NO lines at all (a payment
+        // path that saved the order without its items). Counting
+        // lines per product would double-write: checkout merges
+        // two quote lines of one product into a single order line.
+        $r = self::q("SELECT COUNT(*) AS c FROM " . TABLE_ORDERS_PRODUCTS
+            . " WHERE orders_id = " . $orderId);
+        if (!$r->EOF && (int)$r->fields['c'] > 0) return 0;
         $t = self::totals($quote, $items);
         $inserted = 0;
         foreach ($items as $it) {
             $pid = (int)$it['products_id'];
-            if (($existing[$pid] ?? 0) > 0) {
-                $existing[$pid]--;
-                continue;
-            }
             $orderQty = (float)$it['qty'];
             $orderPrice = (float)$it['unit_price'];
             if (($it['unit_basis'] ?? 'each') === 'carton'
@@ -6540,7 +7032,15 @@ class ZenxQuoteManager
         return $inserted;
     }
 
-    /** After normal checkout creates an order for an accepted quote. */
+    /**
+     * Link a checkout order back to its quote. Called on
+     * NOTIFY_CHECKOUT_PROCESS_AFTER_ORDER_CREATE_ADD_PRODUCTS,
+     * after core has written the order lines (linking earlier
+     * double-writes them). PayPal Website Payments Standard
+     * creates the order in ipn_main_handler.php from a stored
+     * session copy; the paypal_ipn auto-loader loads the observer
+     * there on versions whose IPN page does not.
+     */
     public static function linkCheckoutOrder(int $orderId): void
     {
         global $db;
@@ -6584,6 +7084,13 @@ class ZenxQuoteManager
                     . "% service fee " . zen_db_input(self::money((float)($_SESSION['zenx_quote_checkout']['fee_due'] ?? 0)))
                 : '')
             . ")."
+            . ((float)($_SESSION['zenx_quote_checkout']['total'] ?? 0)
+                > (float)($_SESSION['zenx_quote_checkout']['due_now'] ?? 0) + 0.005
+                ? ' Order total is the amount due now (deposit); the balance of '
+                    . zen_db_input(self::money((float)$_SESSION['zenx_quote_checkout']['total']
+                        - (float)$_SESSION['zenx_quote_checkout']['due_now']))
+                    . ' is still owed, so sales reports show the deposit only.'
+                : '')
             . (!empty($_SESSION['zenx_quote_checkout']['barrier_text'])
                 ? " " . zen_db_input((string)$_SESSION['zenx_quote_checkout']['barrier_text']) : '')
             . "')");
@@ -6608,15 +7115,12 @@ class ZenxQuoteManager
         $page = 0;
         $y = 0.0;
         $esc = static function (string $s): string {
-            $s = str_replace(["\u2014", "\u2013", "\u2022", "\u2019", "\u201c", "\u201d"],
-                ['-', '-', '-', "'", '"', '"'], $s);
-            $s = iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s);
-            return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], (string)$s);
+            return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'],
+                self::pdfText($s));
         };
         $width = static function (string $s, float $size, bool $bold = false): float {
             // Helvetica average advance, good enough for right-align.
-            return strlen(iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s) ?: $s)
-                * $size * ($bold ? 0.56 : 0.52);
+            return strlen(self::pdfText($s)) * $size * ($bold ? 0.56 : 0.52);
         };
         $text = function (float $x, float $yy, float $size, bool $bold, string $str) use (&$pages, &$page, $esc) {
             $pages[$page][] = 'BT /' . ($bold ? 'F2' : 'F1') . ' ' . $size
@@ -6679,11 +7183,14 @@ class ZenxQuoteManager
             $basis = (string)($it['unit_basis'] ?? 'each');
             $qtyText = self::qty($it['qty'])
                 . ($basis === 'carton' ? ' cartons' : ($basis === 'sqft' ? ' sq ft' : ''));
-            $unitText = self::money((float)$it['unit_price'])
+            $unitText = self::pdfMoney((float)$it['unit_price'])
                 . ($basis === 'carton' ? '/carton' : ($basis === 'sqft' ? '/sq ft' : ''));
             $nameLines = $wrap(self::cleanCustomerText($it['products_name'] ?? ''), 54);
             $modelLines = $wrap(self::cleanCustomerText($it['products_model'] ?? ''), 17);
             $subLines = [];
+            foreach (self::attributeLines($it) as $optionLine) {
+                $subLines = array_merge($subLines, $wrap($optionLine, 62));
+            }
             $ctx = self::areaContext($it);
             if ($ctx !== '') $subLines = array_merge($subLines, $wrap($ctx, 62));
             $note = self::customerLineNote($it);
@@ -6703,7 +7210,7 @@ class ZenxQuoteManager
             $right(430, $rowY, 9.5, false, $qtyText);
             $right(500, $rowY, 9.5, false, $unitText);
             $right(556, $rowY, 9.5, true,
-                self::money((float)$it['qty'] * (float)$it['unit_price']));
+                self::pdfMoney((float)$it['qty'] * (float)$it['unit_price']));
             $subY = $rowY - max(count($nameLines), count($modelLines), 1) * 11;
             foreach ($subLines as $line) {
                 $text(58, $subY, 8.5, false, $line);
@@ -6741,9 +7248,9 @@ class ZenxQuoteManager
             $right(564, $y, $size, $bold, $amount);
             $y -= max(1, count($labelLines)) * 12 + 3;
         };
-        $totalRow('Subtotal', self::money($t['subtotal']));
+        $totalRow('Subtotal', self::pdfMoney($t['subtotal']));
         if ($t['discount'] > 0) {
-            $totalRow(self::discountLabel($t), '-' . self::money($t['discount']));
+            $totalRow(self::discountLabel($t), '-' . self::pdfMoney($t['discount']));
         }
         $fulfillment = self::normalizeFulfillment($quote['fulfillment'] ?? '');
         if ($fulfillment !== 'either') {
@@ -6755,8 +7262,8 @@ class ZenxQuoteManager
         $totalRow(self::shippingLabel($quote)
             . (($fulfillment === 'ship_parcel' || $fulfillment === 'ship_freight')
                 && $carrier !== '' ? ' (' . self::cleanCustomerText($carrier) . ')' : ''),
-            self::money($t['shipping']));
-        $totalRow(self::taxBasisLabel($t), self::money($t['tax'])
+            self::pdfMoney($t['shipping']));
+        $totalRow(self::taxBasisLabel($t), self::pdfMoney($t['tax'])
             . (!empty($t['tax_exempt']) ? ' (exempt)' : ''));
         $y -= 2;
         [, $ar, $ag, $ab] = self::docAccent();
@@ -6765,23 +7272,23 @@ class ZenxQuoteManager
             . ' m 564 ' . round($y, 1) . ' l S 0 0 0 RG';
         $y -= 17;
         $totalRow($t['fee_percent'] > 0 ? 'Total before payment-method service fee' : 'Total',
-            self::money($t['total']), true, 11.5);
-        $totalRow($t['terms_label'], self::money($t['due_now']), true);
+            self::pdfMoney($t['total']), true, 11.5);
+        $totalRow($t['terms_label'], self::pdfMoney($t['due_now']), true);
         if ($t['balance'] > 0) {
-            $totalRow($t['balance_label'], self::money($t['balance']), true);
+            $totalRow($t['balance_label'], self::pdfMoney($t['balance']), true);
         }
         if ($t['fee_percent'] > 0) {
             [$feeLabels, $freeLabels] = self::paymentFeeMethodLabels();
             $pct = self::qty($t['fee_percent']) . '%';
             if ($t['payment_method'] !== '' && $t['fee_applies']) {
                 $totalRow('Due now including ' . $pct . ' service fee',
-                    self::money($t['due_now_with_fee']));
+                    self::pdfMoney($t['due_now_with_fee']));
             } elseif ($t['payment_method'] === '') {
                 $totalRow($t['terms_label'] . ' by ' . implode(', ', $freeLabels)
-                    . ' (no service fee)', self::money($t['due_now']));
+                    . ' (no service fee)', self::pdfMoney($t['due_now']));
                 $totalRow($t['terms_label'] . ' by ' . implode(' or ', $feeLabels)
                     . ' (includes ' . $pct . ' service fee)',
-                    self::money($t['due_now_with_fee']));
+                    self::pdfMoney($t['due_now_with_fee']));
             }
         }
         $message = self::customerMessageText($quote);
@@ -6806,9 +7313,10 @@ class ZenxQuoteManager
         }
         $pageCount = count($pages);
         foreach ($pages as $i => $cmds) {
-            $pages[$i][] = 'BT /F1 8 Tf 48 36 Td (Quote '
-                . $esc((string)$quote['quote_number']) . ' — page '
-                . ($i + 1) . ' of ' . $pageCount . ') Tj ET';
+            $pages[$i][] = 'BT /F1 8 Tf 48 36 Td ('
+                . $esc('Quote ' . (string)$quote['quote_number']
+                    . ' — page ' . ($i + 1) . ' of ' . $pageCount)
+                . ') Tj ET';
         }
         // Objects: 1 catalog, 2 pages, 3/4 fonts, optional 5 logo
         // image, then page+content pairs.
@@ -6818,8 +7326,8 @@ class ZenxQuoteManager
         for ($i = 0; $i < $pageCount; $i++) $kids[] = ($firstPageId + $i * 2) . ' 0 R';
         $objs[] = '<< /Type /Catalog /Pages 2 0 R >>';
         $objs[] = '<< /Type /Pages /Kids [' . implode(' ', $kids) . '] /Count ' . $pageCount . ' >>';
-        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
-        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+        $objs[] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
         if ($logo !== null) {
             $objs[] = '<< /Type /XObject /Subtype /Image /Width ' . $logo[1]
                 . ' /Height ' . $logo[2]

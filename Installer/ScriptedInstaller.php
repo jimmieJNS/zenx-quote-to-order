@@ -5,7 +5,7 @@ if (!defined('IS_ADMIN_FLAG')) {
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
 /**
- * zenX Quote-to-Order & Pay Link installer (v1.2.33).
+ * zenX Quote-to-Order & Pay Link installer (v1.2.38).
  * Creates quote tables, Configuration > zenX Quote-to-Order settings,
  * the Customers > zenX Quotes admin page, and enables the quote
  * order-total adjustment and session-guarded quote shipping
@@ -154,6 +154,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             attributes text,
             note varchar(255) NOT NULL DEFAULT '',
             taxable tinyint(1) NOT NULL DEFAULT 1,
+            is_service tinyint(1) DEFAULT NULL,
             PRIMARY KEY (item_id), KEY idx_quote (quote_id), KEY idx_product (products_id)
         ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
         $db->Execute("CREATE TABLE IF NOT EXISTS " . $p . "zenx_quote_history (
@@ -177,6 +178,10 @@ class ScriptedInstaller extends ScriptedInstallBase
             'coverage_sqft' => "decimal(10,2) NOT NULL DEFAULT 0.00",
             'waste_percent' => "decimal(6,2) NOT NULL DEFAULT 0.00",
             'unit_basis' => "varchar(16) NOT NULL DEFAULT 'each'",
+            // v1.2.38 per-line Service choice: NULL = Auto (name
+            // check), 1 = service, 0 = goods. Existing lines stay
+            // Auto, so nothing changes until staff classify a line.
+            'is_service' => "tinyint(1) DEFAULT NULL",
         ];
         foreach ($add as $col => $def) {
             if (!in_array($col, $cols, true)) {
@@ -245,6 +250,18 @@ class ScriptedInstaller extends ScriptedInstallBase
             $db->Execute("ALTER TABLE " . $p . "zenx_quote_quotes"
                 . " MODIFY fulfillment varchar(32) NOT NULL DEFAULT 'either'");
         }
+        // v1.2.38 guest-request rate log (IP hash + email), so the
+        // per-hour limit survives a fresh session. Rows are pruned
+        // after a day by the manager.
+        $db->Execute("CREATE TABLE IF NOT EXISTS " . $p . "zenx_quote_requests (
+            request_id int(11) NOT NULL AUTO_INCREMENT,
+            ip_hash char(64) NOT NULL DEFAULT '',
+            email varchar(255) NOT NULL DEFAULT '',
+            date_added datetime DEFAULT NULL,
+            PRIMARY KEY (request_id),
+            KEY idx_ip (ip_hash, date_added),
+            KEY idx_email (email(191), date_added)
+        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
         // Form builder definition (one row, form_id = 1). Seeded by
         // seedFormDefinition(): generic preset on a fresh install,
         // the store's existing questionnaire on upgrade.
@@ -425,6 +442,8 @@ class ScriptedInstaller extends ScriptedInstallBase
             'ZENX_QUOTE_REQUIRE_PHONE' => ['Require Phone Number', 'false', 'Require a phone number on quote requests.', $bool],
             'ZENX_QUOTE_REQUIRE_FULL_NAME' => ['Require Full Name', 'false', 'Require first and last name on customer quote requests (popup and full form). Staff-created quotes in admin are exempt. Guests can still request a quote when Allow Guest Requests is on — logging in only pre-fills details.', $bool],
             'ZENX_QUOTE_REQUIRE_DELIVERY_ADDRESS' => ['Require Full Delivery Address', 'false', 'Require the full delivery/job address (street, town/city, state and ZIP) on every customer quote request, pickup included, so delivery and freight can be quoted without a follow-up email. The popup location question collects it (a separate street-address question is then hidden to avoid asking twice) and the full form gains address fields. Staff-created quotes in admin are exempt.', $bool],
+            'ZENX_QUOTE_REQUEST_LIMIT_PER_HOUR' => ['Quote Requests Per Hour', '5', 'Most quote requests one visitor (by IP address) or one email address may send per hour, kept in the database so a new session does not reset it. Each request emails the typed address, so this also caps mail to an address someone else typed. Default: 5. 0 = off.', null],
+            'ZENX_QUOTE_LINK_EXPIRY_DAYS' => ['Quote Link Lifetime (days)', '180', 'Days after a quote is sent (or requested, if never sent) that the customer link in old emails stops showing the quote. Staff can resend for a fresh link. Default: 180. 0 = links never expire.', null],
             'ZENX_QUOTE_DEFAULT_EXPIRY_DAYS' => ['Default Quote Validity (days)', '14', 'Days a sent quote stays valid. 0 = no expiry.', null],
             'ZENX_QUOTE_DEFAULT_DEPOSIT_PERCENT' => ['Default Deposit %', '0', 'Deposit due on acceptance when the customer is not sure about installation or did not answer, as a percent of the total. Staff can select a different % per quote. 0 or 100 = full amount due.', null],
             'ZENX_QUOTE_INSTALL_DEPOSIT_PERCENT' => ['Installation Deposit %', '50', 'When installation is included, this percent is due now and the balance is due on completion.', null],
@@ -455,7 +474,7 @@ class ScriptedInstaller extends ScriptedInstallBase
             'ZENX_QUOTE_PAYMENT_MODULES' => ['Checkout Module For Each Payment Choice', 'credit_card:authorizenet_accept,paypal:paypalr,zelle:zelle,check:moneyorder', 'Which checkout payment module to preselect for each payment choice, as key:module pairs separated by commas (the module is its file name without .php). A choice with no pair, or a module that is not installed, preselects nothing.', null],
             'ZENX_QUOTE_TERMS' => ['Quote Terms', '', 'Terms shown on the quote page, PDF and quote email (optional).', null],
             'ZENX_QUOTE_EMAIL_CUSTOMER' => ['Email Customer on Updates', 'true', 'Email the customer when a quote is received, sent, reminded and converted.', $bool],
-            'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => ['Attach Payment Forms to Quote Email', 'true', 'Attach the quote-specific Check Authorization and Credit Card Authorization forms to the sent quote email, and spell out the three payment choices before the pay link: check (no service fee, form attached), Zelle (no service fee), then card/PayPal online including the service fee. Turn off to send the pay link without the forms (staff can still send a form from quote detail).', $bool],
+            'ZENX_QUOTE_ATTACH_PAYMENT_FORMS' => ['Attach Payment Forms to Quote Email', 'false', 'Attach the quote-specific Check Authorization and Credit Card Authorization forms to the sent quote email, and spell out the three payment choices before the pay link: check (no service fee, form attached), Zelle (no service fee), then card/PayPal online including the service fee. Default off: the card form asks for card details on paper (it has no security-code field), so turn this on only if your shop takes payment that way. Staff can always send a form from quote detail. Existing shops keep their saved choice.', $bool],
             'ZENX_QUOTE_ITEMIZED_EMAIL' => ['Itemized Quote Email', 'true', 'List every quote line (item, model, quantity, unit price and amount) plus subtotal, discount, shipping/drop fee, tax, total, deposit and balance in the sent quote email, like an order invoice. Turn off to email totals only (the attached PDF and pay link still show every line).', $bool],
             'ZENX_QUOTE_DOC_LOGO' => ['Document Logo', '', 'Logo shown top-right on the quote email, quote PDF and payment authorization forms. Blank (default) = your template logo, else the classic header logo image. Or enter a catalog-relative path (e.g. images/my-logo.png) or a full https:// URL. PNG, JPG and GIF work; a transparent PNG is flattened onto white in PDFs.', null],
             'ZENX_QUOTE_DOC_ACCENT_COLOR' => ['Document Accent Colour', '#1b3a5c', 'Hex colour for document headings, the item-table header and the pay-link button in the quote email, quote PDF and payment forms. Default is navy (#1b3a5c); enter any #rrggbb colour to match your branding.', null],
@@ -637,14 +656,73 @@ class ScriptedInstaller extends ScriptedInstallBase
         $db->Execute("DELETE FROM " . $configTable . " WHERE configuration_key LIKE 'MODULE_SHIPPING_ZENXQUOTE_%'");
     }
 
+    /** Is a bundled module still installed (status key or list)? */
+    private function moduleStillInstalled(string $statusKey,
+        string $listKey, string $file): bool
+    {
+        global $db;
+        $configTable = defined('TABLE_CONFIGURATION') ? TABLE_CONFIGURATION
+            : (defined('DB_PREFIX') ? DB_PREFIX : '') . 'configuration';
+        $r = $db->Execute("SELECT configuration_id FROM " . $configTable
+            . " WHERE configuration_key = '" . $statusKey . "' LIMIT 1");
+        if (!$r->EOF) return true;
+        $r = $db->Execute("SELECT configuration_value FROM " . $configTable
+            . " WHERE configuration_key = '" . $listKey . "' LIMIT 1");
+        return !$r->EOF && in_array($file, array_map('trim',
+            explode(';', (string)$r->fields['configuration_value'])), true);
+    }
+
+    /**
+     * Install the bundled order-total/shipping modules, respecting
+     * an owner who removed one: after the first install/upgrade
+     * that seeds them (marker setting), an upgrade only puts back
+     * a module that is still installed.
+     */
+    private function installBundledModules(bool $isUpgrade): void
+    {
+        global $db;
+        $configTable = defined('TABLE_CONFIGURATION') ? TABLE_CONFIGURATION
+            : (defined('DB_PREFIX') ? DB_PREFIX : '') . 'configuration';
+        $seeded = false;
+        if ($isUpgrade) {
+            $r = $db->Execute("SELECT configuration_id FROM " . $configTable
+                . " WHERE configuration_key = 'ZENX_QUOTE_MODULES_SEEDED'"
+                . " LIMIT 1");
+            $seeded = !$r->EOF;
+        }
+        if (!$seeded || $this->moduleStillInstalled(
+            'MODULE_ORDER_TOTAL_ZENX_QUOTE_STATUS',
+            'MODULE_ORDER_TOTAL_INSTALLED', 'ot_zenx_quote.php')) {
+            $this->installOrderTotalModule();
+        }
+        if (!$seeded || $this->moduleStillInstalled(
+            'MODULE_SHIPPING_ZENXQUOTE_STATUS',
+            'MODULE_SHIPPING_INSTALLED', 'zenxquote.php')) {
+            $this->installShippingModule();
+        }
+        if (!$seeded) {
+            $groupId = $this->zenxAddConfigurationGroup([
+                'configuration_group_title' => 'zenX Quote-to-Order',
+                'configuration_group_description' => 'Request-a-quote, quote inbox, pay link and conversion settings',
+                'visible' => 1,
+            ]);
+            $this->zenxAddConfigurationKey('ZENX_QUOTE_MODULES_SEEDED', [
+                'configuration_title' => 'Bundled Modules Seeded (internal)',
+                'configuration_value' => 'true',
+                'configuration_description' => 'Internal: the bundled quote order-total and shipping modules have been seeded once, so upgrades respect an owner removing one. Do not edit.',
+                'configuration_group_id' => $groupId,
+                'sort_order' => 999,
+            ]);
+        }
+    }
+
     protected function executeInstall()
     {
         $this->createTables();
         $this->seedFormDefinition(false);
         $this->installSettings();
         $this->registerAdminPage();
-        $this->installOrderTotalModule();
-        $this->installShippingModule();
+        $this->installBundledModules(false);
         parent::executeInstall();
     }
     protected function executeUpgrade($oldVersion = null)
@@ -656,8 +734,7 @@ class ScriptedInstaller extends ScriptedInstallBase
         $this->zenxSeedPaymentModules();
         $this->installSettings();
         $this->registerAdminPage();
-        $this->installOrderTotalModule();
-        $this->installShippingModule();
+        $this->installBundledModules(true);
         // Replace the photo folder rule that made Apache refuse photos.
         $guard = (defined('DIR_FS_CATALOG') ? DIR_FS_CATALOG : '') . 'images/zenx_quote_photos/.htaccess';
         if (is_file($guard) && is_writable($guard)) {

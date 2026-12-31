@@ -15,7 +15,7 @@ foreach ([&$_GET, &$_POST] as &$zqInput) {
     foreach (['zenx_action', 'action', 'term', 'quote', 'token', 'products_id', 'print', 'pdf', 'area_sqft',
         'waste_percent', 'from_cart', 'barrier_notice', 'zenx_hp_field', 'zenx_form_token', 'customer_name',
         'customer_email', 'customer_phone', 'customer_company', 'needed_by', 'fulfillment', 'notes',
-        'quote_source', 'delivery_street', 'delivery_city', 'delivery_state', 'delivery_zip', 'payment_method',
+        'quote_source', 'delivery_street', 'delivery_city', 'delivery_state', 'delivery_zip', 'delivery_country', 'payment_method',
         'barrier_choice', 'barrier_subfloor', 'barrier_install_state', 'decline_reason', 'question', 'stairs',
         'stair_count', 'transitions', 'transition_other', 'transition_notes', 'product_addons_details',
         'room_length_ft', 'room_width_ft'] as $zqKey) {
@@ -184,7 +184,7 @@ $zenxQuoteContact = [
     'email' => (string)($_SESSION['customer_email_address'] ?? ''),
     'phone' => '',
     'company' => '',
-    'street' => '', 'city' => '', 'state' => '', 'zip' => '',
+    'street' => '', 'city' => '', 'state' => '', 'zip' => '', 'country' => '',
 ];
 if ($customerId > 0) {
     foreach (ZenxQuoteManager::customerPrefill($customerId) as $key => $value) {
@@ -196,7 +196,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'reque
     foreach (['name' => 'customer_name', 'email' => 'customer_email',
               'phone' => 'customer_phone', 'company' => 'customer_company',
               'street' => 'delivery_street', 'city' => 'delivery_city',
-              'state' => 'delivery_state', 'zip' => 'delivery_zip'] as $key => $field) {
+              'state' => 'delivery_state', 'zip' => 'delivery_zip',
+              'country' => 'delivery_country'] as $key => $field) {
         if (isset($_POST[$field])) $zenxQuoteContact[$key] = (string)$_POST[$field];
     }
 }
@@ -212,7 +213,7 @@ if (!empty($_GET['products_id'])) {
         $waste = isset($_GET['waste_percent']) && $_GET['waste_percent'] !== ''
             ? max(0.0, min(50.0, (float)$_GET['waste_percent'])) : ZenxQuoteManager::areaWastePercent();
         $zenxQuotePrefill[] = ['products_id' => (int)$p['products_id'], 'name' => (string)$p['products_name'],
-            'model' => (string)$p['products_model'], 'qty' => 1, 'unit_price' => (float)$p['products_price'],
+            'model' => (string)$p['products_model'], 'qty' => 1, 'unit_price' => ZenxQuoteManager::startingPrice((int)$p['products_id']),
             'is_area' => $info['is_area'], 'area_sqft' => $area, 'coverage_sqft' => (float)$info['coverage'],
             'waste_percent' => $waste, 'area_mode' => (int)$info['mode']];
     }
@@ -230,7 +231,14 @@ if (!empty($_GET['products_id'])) {
             'model' => (string)($cp['model'] ?? ''),
             'qty' => (float)($cp['quantity'] ?? 1),
             'unit_price' => (float)($cp['final_price'] ?? $cp['price'] ?? 0),
-            'attributes' => !empty($cp['attributes']) ? json_encode($cp['attributes']) : '',
+            // Chosen options AND typed text (engraving etc.):
+            // attributes alone holds only the option numbers.
+            'attributes' => ZenxQuoteManager::encodeAttributes([
+                'options' => is_array($cp['attributes'] ?? null)
+                    ? $cp['attributes'] : [],
+                'values' => is_array($cp['attributes_values'] ?? null)
+                    ? $cp['attributes_values'] : [],
+            ]),
             'is_area' => $info['is_area'],
             'area_sqft' => $info['is_area'] ? (float)($cp['quantity'] ?? 0) : 0,
             'coverage_sqft' => (float)$info['coverage'],
@@ -245,6 +253,15 @@ if (!empty($_GET['products_id'])) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'request') {
     if ($customerId <= 0 && ZenxQuoteManager::cfg('ALLOW_GUEST', 'true') !== 'true') {
         $zenxQuoteError = 'Please log in or create an account to request a quote.';
+    } elseif (trim((string)($_POST['zenx_hp_field'] ?? '')) !== '') {
+        $zenxQuoteError = 'We could not save your request. Please try again or contact us.';
+    } elseif ((int)($_SESSION['zenx_quote_form_started'] ?? 0) <= 0
+        || time() - (int)$_SESSION['zenx_quote_form_started']
+            < max(0, min(60, (int)ZenxQuoteManager::cfg('QUESTIONNAIRE_MIN_SECONDS', '3')))) {
+        $zenxQuoteError = 'Please take a moment to check your answers, then send again.';
+        if ((int)($_SESSION['zenx_quote_form_started'] ?? 0) <= 0) {
+            $_SESSION['zenx_quote_form_started'] = time();
+        }
     } elseif (count($zqRecent = array_filter(
             is_array($_SESSION['zenx_quote_form_submits'] ?? null) ? $_SESSION['zenx_quote_form_submits'] : [],
             static fn($t) => time() - (int)$t < 3600)) >= 5) {
@@ -269,6 +286,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'reque
             'city' => substr(trim((string)($_POST['delivery_city'] ?? '')), 0, 80),
             'state' => substr(trim((string)($_POST['delivery_state'] ?? '')), 0, 32),
             'zip' => substr(trim((string)($_POST['delivery_zip'] ?? '')), 0, 12),
+            'country' => substr(trim((string)($_POST['delivery_country'] ?? '')), 0, 64),
         ];
         $questionnaire = ['source' => (($_POST['quote_source'] ?? '') === 'cart' ? 'cart' : 'form')];
         $fullAddress = ZenxQuoteManager::formatDeliveryAddress($deliveryAddress);
@@ -318,6 +336,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'reque
 // View / act on a quote by number + token.
 if (!empty($_GET['quote'])) {
     $zenxQuote = ZenxQuoteManager::getByNumberToken((string)$_GET['quote'], (string)($_GET['token'] ?? ''));
+    if ($zenxQuote && ZenxQuoteManager::linkExpired($zenxQuote)) {
+        // Old forwarded links stop showing the quote after the
+        // Quote Link Lifetime setting; staff can resend a fresh one.
+        $zenxQuote = null;
+        $zenxQuoteError = 'That quote link has expired. Please contact us and we will send you a fresh link.';
+    }
     if ($zenxQuote) {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $action = (string)($_POST['action'] ?? '');
@@ -395,12 +419,15 @@ if (!empty($_GET['quote'])) {
         if (!empty($_GET['barrier'])) $zenxQuoteNotice = substr(trim((string)($_GET['barrier_notice'] ?? 'Vapor barrier choice recorded.')), 0, 500);
         $breadcrumb->add('Quotes', zen_href_link('zenx_quote'));
         $breadcrumb->add((string)$zenxQuote['quote_number']);
-    } else {
+    } elseif ($zenxQuoteError === '') {
         $zenxQuoteError = 'That quote link is not valid. Please check the link from your email.';
     }
 }
 
 if ($zenxQuoteView === 'home') {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        $_SESSION['zenx_quote_form_started'] = time();
+    }
     $breadcrumb->add('Quotes');
     if ($customerId > 0) $zenxQuoteMine = ZenxQuoteManager::customerQuotes($customerId);
 }

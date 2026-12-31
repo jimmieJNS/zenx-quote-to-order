@@ -121,6 +121,7 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
     <tbody>
     <?php foreach ($zenxQuoteItems as $it) { ?>
       <tr><td class="zenx-quote-cell-item"><?php echo $e($it['products_name']); ?><?php if ($it['products_model'] !== '') { ?> (<?php echo $e($it['products_model']); ?>)<?php } ?>
+      <?php foreach (ZenxQuoteManager::attributeLines($it) as $zqOpt) { ?><br><small><?php echo $e($zqOpt); ?></small><?php } ?>
       <?php $ctx = ZenxQuoteManager::areaContext($it); if ($ctx !== '') { ?><br><small><?php echo $e($ctx); ?></small><?php } ?>
       <?php $zqNote = ZenxQuoteManager::customerLineNote($it); if ($zqNote !== '') { ?><br><small><?php echo $e($zqNote); ?></small><?php } ?></td>
       <td data-label="Qty"><?php echo $e(ZenxQuoteManager::qty($it['qty'])); ?><?php echo ($it['unit_basis'] ?? 'each') === 'carton' ? ' cartons' : ((($it['unit_basis'] ?? 'each') === 'sqft') ? ' sq ft' : ''); ?></td>
@@ -357,6 +358,7 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
   <?php echo zen_draw_form('zenx_quote_request', zen_href_link('zenx_quote')); ?>
     <?php echo zen_draw_hidden_field('action', 'request'); ?>
     <?php echo zen_draw_hidden_field('quote_source', ($zenxQuoteSource ?? 'form') === 'cart' ? 'cart' : 'form'); ?>
+    <p class="zenx-quote-hp" aria-hidden="true"><label>Leave this field empty<input type="text" name="zenx_hp_field" tabindex="-1" autocomplete="off"></label></p>
     <div class="zenx-quote-box">
       <p><label><?php echo ZenxQuoteManager::requireFullName() ? 'Your full name *' : 'Your name *'; ?><br><input type="text" name="customer_name" size="40" required autocomplete="name" maxlength="128"<?php echo ZenxQuoteManager::requireFullName() ? ' placeholder="First and last name" pattern=".*\\S+\\s+\\S+.*" title="Please enter your first and last name"' : ''; ?>
         value="<?php echo $e($zenxQuoteContact['name'] ?? ''); ?>"></label></p>
@@ -375,9 +377,15 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
           value="<?php echo $e($zenxQuoteContact['city'] ?? ''); ?>"></label></p>
         <p><label>State *<br><input type="text" name="delivery_state" size="12" required autocomplete="address-level1" maxlength="32" placeholder="e.g. FL"
           value="<?php echo $e($zenxQuoteContact['state'] ?? ''); ?>"></label>
-        &nbsp;<label>ZIP code *<br><input type="text" name="delivery_zip" size="12" required autocomplete="postal-code" maxlength="12" inputmode="numeric"
+        &nbsp;<label>ZIP / postal code *<br><input type="text" name="delivery_zip" size="12" required autocomplete="postal-code" maxlength="12"
           value="<?php echo $e($zenxQuoteContact['zip'] ?? ''); ?>"></label></p>
+        <p><label>Country<br><input type="text" name="delivery_country" size="24" autocomplete="country-name" maxlength="64"
+          value="<?php echo $e($zenxQuoteContact['country'] ?? ''); ?>"></label></p>
       </fieldset>
+<?php } ?>
+<?php if (!ZenxQuoteManager::requireDeliveryAddress()) { ?>
+      <p><label>Country (if outside our country)<br><input type="text" name="delivery_country" size="24" autocomplete="country-name" maxlength="64"
+        value="<?php echo $e($zenxQuoteContact['country'] ?? ''); ?>"></label></p>
 <?php } ?>
       <p><label>Needed by<br><input type="date" name="needed_by"></label>
       &nbsp;<label>Delivery or pickup<br>
@@ -402,7 +410,8 @@ $storeName = defined('STORE_NAME') ? STORE_NAME : 'Our store';
               value="<?php echo $e($line['name'] ?? ''); ?>"
               placeholder="Search product name or model, or describe the item"></div>
               <input type="hidden" name="line_products_id[]" value="<?php echo (int)($line['products_id'] ?? 0); ?>">
-              <input type="hidden" name="line_attributes[]" value="<?php echo $e($line['attributes'] ?? ''); ?>"></td>
+              <input type="hidden" name="line_attributes[]" value="<?php echo $e($line['attributes'] ?? ''); ?>">
+              <?php foreach (ZenxQuoteManager::attributeLines($line) as $zqOpt) { ?><br><small><?php echo $e($zqOpt); ?></small><?php } ?></td>
           <td><input type="text" name="line_model[]" size="14" value="<?php echo $e($line['model'] ?? ''); ?>"></td>
           <td><?php if (!empty($line['is_area'])) { $cov = (float)($line['coverage_sqft'] ?? 0); ?>
             <label>Square feet to cover *<br>

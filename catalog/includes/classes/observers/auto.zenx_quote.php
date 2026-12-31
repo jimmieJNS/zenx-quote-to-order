@@ -12,8 +12,14 @@ class zcObserverZenxQuote extends base
 {
     public function __construct()
     {
-        $this->guardQuoteCheckout();
-        $this->attach($this, ['NOTIFY_FOOTER_END', 'NOTIFY_CHECKOUT_PROCESS_AFTER_ORDER_CREATE', 'NOTIFY_SHIPPING_MODULE_GET_ALL_QUOTES', 'NOTIFY_SHIPPING_MODULE_CALCULATE_CHEAPEST']);
+        // On the PayPal IPN page this observer is loaded by the
+        // paypal_ipn auto-loader only to hear the order-created
+        // event; there is no shopper session to guard there (the
+        // stored session copy is restored by core afterwards).
+        if (!defined('ZENX_QUOTE_PAYPAL_IPN')) {
+            $this->guardQuoteCheckout();
+        }
+        $this->attach($this, ['NOTIFY_FOOTER_END', 'NOTIFY_CHECKOUT_PROCESS_AFTER_ORDER_CREATE_ADD_PRODUCTS', 'NOTIFY_SHIPPING_MODULE_GET_ALL_QUOTES', 'NOTIFY_SHIPPING_MODULE_CALCULATE_CHEAPEST']);
     }
     /**
      * Runs on every storefront request while an accepted quote is in the
@@ -26,6 +32,22 @@ class zcObserverZenxQuote extends base
         if (empty($_SESSION['zenx_quote_checkout']['quote_id'])) return;
         if (!class_exists('ZenxQuoteManager')) require_once __DIR__ . '/../ZenxQuoteManager.php';
         $page = (string)($current_page_base ?? ($_GET['main_page'] ?? ''));
+        // Returning from PayPal Website Payments Standard: the
+        // order was made by ipn_main_handler.php from a stored
+        // session copy, so this session still holds the quote.
+        // Never stop that customer or tell them to accept (and pay)
+        // again: let checkout_process finish, then drop the quote
+        // quietly on the success page.
+        $paypalReturn = ($page === 'checkout_process'
+                || $page === 'checkout_success')
+            && (($_GET['referer'] ?? '') === 'paypal'
+                || ($_SESSION['payment'] ?? '') === 'paypal');
+        if ($paypalReturn) {
+            if ($page === 'checkout_success') {
+                ZenxQuoteManager::clearCheckout();
+            }
+            return;
+        }
         $inCheckout = strpos($page, 'checkout') === 0 && $page !== 'checkout_success';
         $problem = ZenxQuoteManager::checkoutProblem();
         if ($problem !== '') {
@@ -48,9 +70,16 @@ class zcObserverZenxQuote extends base
 
     public function update(&$class, $eventID, $paramsArray = [], &$param2 = null)
     {
-        if ($eventID === 'NOTIFY_CHECKOUT_PROCESS_AFTER_ORDER_CREATE') {
+        if ($eventID === 'NOTIFY_CHECKOUT_PROCESS_AFTER_ORDER_CREATE_ADD_PRODUCTS') {
             if (!class_exists('ZenxQuoteManager')) require_once __DIR__ . '/../ZenxQuoteManager.php';
-            ZenxQuoteManager::linkCheckoutOrder((int)$paramsArray);
+            // Core checkout sends the order id; older PayPal IPN
+            // pages send no id, where the global $insert_id holds it.
+            $orderId = (int)$paramsArray;
+            if ($orderId <= 0) {
+                global $insert_id;
+                $orderId = (int)($insert_id ?? 0);
+            }
+            ZenxQuoteManager::linkCheckoutOrder($orderId);
             return;
         }
         if ($eventID === 'NOTIFY_SHIPPING_MODULE_GET_ALL_QUOTES'
@@ -215,7 +244,7 @@ fieldset.zqq-field{border:0;padding:0}
 <?php } ?>
 </style>
 <?php if ($questionnaire) { ?>
-<div class="zqq-overlay" id="zqqOverlay" data-zenx-quote-version="1.2.33" hidden>
+<div class="zqq-overlay" id="zqqOverlay" data-zenx-quote-version="1.2.38" hidden>
   <div class="zqq-modal" role="dialog" aria-modal="true" aria-labelledby="zqqTitle" aria-describedby="zqqIntro">
     <div class="zqq-head">
       <h2 id="zqqTitle"><?php echo $e(ZenxQuoteManager::questionnaireTitle()); ?></h2>

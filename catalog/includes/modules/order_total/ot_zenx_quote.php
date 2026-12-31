@@ -66,7 +66,9 @@ class ot_zenx_quote
         if (abs($adjustment) < 0.005) return;
         $order->info['total'] = $due;
         $title = 'Quote ' . $number . ' adjustment:';
-        $text = ($adjustment < 0 ? '-' : '') . $currencies->format(abs($adjustment));
+        $text = ($adjustment < 0 ? '-' : '')
+            . html_entity_decode((string)$currencies->format(abs($adjustment)),
+                ENT_QUOTES, 'UTF-8');
         $this->output[] = [
             'title' => $title,
             'text' => $text,
